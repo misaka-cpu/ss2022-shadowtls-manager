@@ -18,10 +18,10 @@ umask 077
 # 常量与路径定义（仅允许操作以下路径）
 # -----------------------------------------------------------------------------
 # 项目唯一版本常量；远程升级时从该常量提取版本号
-readonly MANAGER_VERSION="v1.0.25"
+readonly MANAGER_VERSION="v1.0.26"
 # 别名：兼容仍在 v0.1.5 及更早版本的客户端进行远程版本探测（它们 grep SCRIPT_VERSION）
 # 必须使用字面量字符串而非 "${MANAGER_VERSION}"，否则旧版客户端 grep + sed 提取到的是字面 ${MANAGER_VERSION}
-readonly SCRIPT_VERSION="v1.0.25"
+readonly SCRIPT_VERSION="v1.0.26"
 
 # 菜单返回码约定（v0.1.5）：
 #   - 普通返回（默认 0 / 非 10）：调用方按既有规则处理 press_any_key
@@ -3744,10 +3744,60 @@ EOF
     safe_remove_tmpfile "${tmp}"
 }
 
+# 只信任对应程序明确报告的版本。纠正旧版回滚遗留的记录，不改节点参数。
+check_component_version() {
+    local component="$1" binary key prefix repo output recorded
+    # 通过名称引用把当前版本、远端版本、状态写回调用方。
+    local -n current="$2" latest="$3" status="$4"
+    case "${component}" in
+        ss2022)
+            binary="${SS_BINARY}" repo="${SS_RUST_REPO}"
+            prefix='(shadowsocks|shadowsocks-rust|ssserver)' ;;
+        shadowtls)
+            binary="${STLS_BINARY}" repo="${STLS_REPO}"
+            prefix='(shadow-tls|shadowtls)' ;;
+        *) return 1 ;;
+    esac
+    key=".${component}.binary_version"
+    current=""
+    latest="$(github_latest_tag "${repo}" 2>/dev/null || true)"
+    local pattern="^${prefix}[[:space:]]+v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9a-zA-Z.-]+)?)[[:space:]]*$"
+    if ! output="$("${binary}" --version 2>&1)"; then
+        if [[ "${component}" == shadowtls ]] && shadowtls_usable; then
+            status="版本未知"
+        elif [[ -z "${latest}" ]]; then
+            status="无法检测（${binary##*/} 无法运行）"
+        else
+            status="需修复（${binary##*/} 无法运行）"
+        fi
+        return 0
+    elif [[ ! "${output}" =~ ${pattern} ]]; then
+        status="版本未知"
+        return 0
+    fi
+    current="v${BASH_REMATCH[2]}"
+    recorded="$(info_get "${key}")"
+    if [[ "${current}" != "${recorded}" ]]; then
+        if ! info_set "${key}" "\"${current}\""; then
+            status="版本记录保存失败，请检查磁盘空间和权限"
+            return 0
+        fi
+        log_info "已校正 ${binary##*/} 版本记录：${recorded:-未知} → ${current}"
+    fi
+    if [[ -z "${latest}" ]]; then
+        status="无法检测"
+    elif [[ "${current}" == "${latest}" ]]; then
+        status="已最新"
+    else
+        # shellcheck disable=SC2034  # status 是调用方的状态变量。
+        status="可更新"
+    fi
+}
+
 # 下载并应用管理脚本更新；下载内容通过 bash -n 校验后才覆盖
 update_manager_script() {
     # 1) 识别真实主脚本路径（即使通过 /usr/local/bin/ss2022 wrapper 启动也能正确解析）
-    local target
+    local expected="$1" target
     target="$(get_manager_script_path)" || target=""
     if [[ -z "${target}" || ! -f "${target}" ]]; then
         log_error "无法识别当前主脚本真实路径"
@@ -3805,6 +3855,11 @@ update_manager_script() {
         log_error "无法从远程脚本提取 MANAGER_VERSION，拒绝覆盖"
         return 1
     fi
+    if [[ "${remote_ver}" != "${expected}" ]]; then
+        safe_remove_tmpfile "${tmp}"
+        log_error "下载版本与检查版本不一致（${remote_ver} / ${expected}），请稍后重试"
+        return 1
+    fi
     log_info "远程版本：${remote_ver}"
 
     # 6) 覆盖到目标
@@ -3848,25 +3903,25 @@ update_manager_script() {
     # 8) 同步快捷命令 wrapper（仅当带项目标记时）
     sync_wrapper_to_target "${target}"
 
-    # 9) 登记"待重启新版菜单"；由 check_and_update_all 在所有更新完成后统一询问 exec/exit
-    #    不在此处就地 exec/exit，避免跳过其它组件的更新（ssserver / shadow-tls / 快捷命令）
-    _MGR_UPDATE_TARGET="${target}"
-    _MGR_UPDATE_VERSION="${installed_ver}"
-    return 0
+    # 不能让旧进程继续使用旧版的下载、校验和回滚逻辑。
+    log_info "正在加载新版管理脚本并重新检查组件..."
+    exec "${target}" --continue-update
+    return 1
 }
 
-# 一键检查更新：列状态表，询问后才应用可用更新
+# 一键检查更新：先处理管理脚本，再由当前版本检查组件。
 check_and_update_all() {
     log_step "一键检查更新"
-
-    # 清掉上一轮可能残留的"待重启"登记
-    _MGR_UPDATE_TARGET=""
-    _MGR_UPDATE_VERSION=""
 
     # ---------- 管理脚本 ----------
     local mgr_cur mgr_remote mgr_state mgr_run_path mgr_shortcut_path mgr_shortcut_target
     mgr_cur="${MANAGER_VERSION}"
-    mgr_remote="$(_fetch_remote_manager_version 2>/dev/null || true)"
+    if [[ "${1:-}" == --continue-update ]]; then
+        # 已在替换前、替换后核对过版本，本轮不再自更新。
+        mgr_remote="${mgr_cur}"
+    else
+        mgr_remote="$(_fetch_remote_manager_version 2>/dev/null || true)"
+    fi
     mgr_run_path="$(get_manager_script_path 2>/dev/null || true)"
     if [[ -f "${SHORTCUT_PATH}" ]]; then
         mgr_shortcut_path="${SHORTCUT_PATH}"
@@ -3890,41 +3945,38 @@ check_and_update_all() {
         mgr_state="可更新"
     fi
 
+    hr
+    cat <<EOF
+管理脚本：
+  - 当前版本: ${mgr_cur}
+  - 远程版本: ${mgr_remote:-未知}
+  - 当前运行路径: ${mgr_run_path:-未识别}
+  - 快捷命令路径: ${mgr_shortcut_path}
+  - 快捷命令指向: ${mgr_shortcut_target}
+  - 状态: ${mgr_state}
+
+EOF
+    local a
+    if [[ "${mgr_state}" == 可更新 ]]; then
+        hr
+        echo "是否先更新管理脚本，再由新版检查组件? [y/N]"
+        read -r a
+        [[ "${a}" =~ ^[Yy]$ ]] || { log_info "已取消"; return; }
+        update_manager_script "${mgr_remote}" || { log_error "管理脚本更新失败，已停止组件更新"; return 1; }
+        return 0
+    fi
+
     # 未安装不请求上游。状态残留、版本未知或查询失败不能算作已最新。
     local ss_cur="—" ss_latest="—" ss_state="未安装"
     if is_ss2022_installed; then
-        ss_cur="$(info_get '.ss2022.binary_version')"
-        ss_latest="$(github_latest_tag "${SS_RUST_REPO}" 2>/dev/null || true)"
-        if [[ -z "${ss_latest}" ]]; then
-            ss_state="无法检测"
-        elif ! ssserver_usable; then
-            ss_state="需修复（ssserver 无法运行）"
-        elif [[ -z "${ss_cur}" ]]; then
-            ss_state="版本未知"
-        elif [[ "${ss_cur}" == "${ss_latest}" ]]; then
-            ss_state="已最新"
-        else
-            ss_state="可更新"
-        fi
+        check_component_version ss2022 ss_cur ss_latest ss_state
     elif [[ "$(info_get '.ss2022.installed')" == true || -e "${SS_CONFIG}" || -e "${SS_SERVICE}" ]]; then
         ss_state="安装不完整，请重新安装"
     fi
 
     local stls_cur="—" stls_latest="—" stls_state="未安装"
     if is_shadowtls_installed; then
-        stls_cur="$(info_get '.shadowtls.binary_version')"
-        stls_latest="$(github_latest_tag "${STLS_REPO}" 2>/dev/null || true)"
-        if [[ -z "${stls_latest}" ]]; then
-            stls_state="无法检测"
-        elif ! shadowtls_usable; then
-            stls_state="需修复（shadow-tls 无法运行）"
-        elif [[ -z "${stls_cur}" ]]; then
-            stls_state="版本未知"
-        elif [[ "${stls_cur}" == "${stls_latest}" ]]; then
-            stls_state="已最新"
-        else
-            stls_state="可更新"
-        fi
+        check_component_version shadowtls stls_cur stls_latest stls_state
     elif [[ "$(info_get '.shadowtls.installed')" == true || "$(info_get '.shadowtls.enabled')" == true || -e "${STLS_SERVICE}" || -e "${STLS_ENV}" ]]; then
         stls_state="安装不完整，请重新启用"
     fi
@@ -3940,16 +3992,7 @@ check_and_update_all() {
     fi
 
     # ---------- 报表 ----------
-    hr
     cat <<EOF
-管理脚本：
-  - 当前版本: ${mgr_cur}
-  - 远程版本: ${mgr_remote:-未知}
-  - 当前运行路径: ${mgr_run_path:-未识别}
-  - 快捷命令路径: ${mgr_shortcut_path}
-  - 快捷命令指向: ${mgr_shortcut_target}
-  - 状态: ${mgr_state}
-
 shadowsocks-rust：
   - 当前版本: ${ss_cur:-未知}
   - 最新版本: ${ss_latest:-未知}
@@ -3987,9 +4030,6 @@ EOF
     read -r a
     [[ "${a}" =~ ^[Yy]$ ]] || { log_info "已取消"; return; }
 
-    if [[ "${mgr_state}" == 可更新 ]]; then
-        update_manager_script || { log_warn "管理脚本更新失败"; failed=1; }
-    fi
     if [[ "${ss_state}" == 可更新 || "${ss_state}" == 需修复* ]]; then
         update_shadowsocks_rust "${ss_latest}" || { log_warn "shadowsocks-rust 更新失败"; failed=1; }
     fi
@@ -4000,24 +4040,6 @@ EOF
         install_shortcut_command || { log_warn "快捷命令修复失败"; failed=1; }
     fi
     if (( failed || incomplete )); then log_warn "部分项目未能完成更新或检查"; fi
-
-    # ---------- 管理脚本更新成功 → 必须重启新版（不允许继续停留在旧进程） ----------
-    if [[ -n "${_MGR_UPDATE_TARGET}" ]]; then
-        hr
-        log_ok "管理脚本已更新，请重新运行 ss2022"
-        log_info "新版本：${_MGR_UPDATE_VERSION:-未知}"
-        echo "主脚本路径:"
-        echo "  ${_MGR_UPDATE_TARGET}"
-        echo "是否立即重新启动新版管理菜单? [Y/n]"
-        read -r a
-        if [[ ! "${a}" =~ ^[Nn]$ ]]; then
-            log_info "正在以新版本重新启动..."
-            exec "${_MGR_UPDATE_TARGET}"
-        fi
-        # 用户不重启 → 旧进程已被新文件覆盖，菜单显示等都会出现版本不一致；直接退出
-        log_warn "退出当前旧进程，请稍后手动运行 ss2022 加载新版本。"
-        exit 0
-    fi
 
     (( ! failed && ! incomplete )) || return 1
     log_ok "更新流程结束。"
@@ -4364,6 +4386,10 @@ main() {
     detect_os
     detect_arch
     ensure_project_dirs
+    if [[ "${1:-}" == --continue-update ]]; then
+        check_and_update_all --continue-update
+        press_any_key
+    fi
     main_loop
 }
 

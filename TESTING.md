@@ -250,10 +250,11 @@
 
 ## 9. 一键检查更新
 
-- ☐ 主菜单 7：列 4 个组件状态表（管理脚本 / shadowsocks-rust / shadow-tls / 快捷命令）
+- ☐ 主菜单 7：先查管理脚本，确认无需自更新或已加载新版后，再检查 shadowsocks-rust、shadow-tls 和快捷命令。
 - ☐ 只在所有组件均为已最新、正常或未安装时显示“全部已是最新”。网络失败、安装不完整、版本未知单独提示。
-- ☐ 有可用更新时：`[y/N]` 确认；N → 不应用
-- ☐ Y → 按顺序应用：管理脚本 → ssserver → shadow-tls → 快捷命令
+- ☐ **(v1.0.26)** `bash tests/test-version-recovery.sh`：模拟实际版本 1.24.0、记录 v1.25.0，检查后自动校正并提示可更新。取消组件更新后不得重启服务或改变节点参数。
+- ☐ 版本无法识别时不覆盖原记录。校正写入失败时不得显示“全部已是最新”或替换该组件。再次回滚后仍应正确识别原版本。
+- ☐ 自更新和组件更新分开确认。若取消自更新、下载版本与检查结果不符或替换失败，本轮不再更新组件。成功后立即加载新版，避免旧进程执行组件更新和重复自更新。
 - ☐ 管理脚本下载后必须 `bash -n` 校验通过才覆盖；失败 → 旧脚本不动 → 提示
 - ☐ 下载、可执行性校验或备份失败不重启服务。切换后启动或保存版本失败，尝试恢复旧二进制并检查服务，版本记录保持不变。停用的 ShadowTLS 不应被拉起。
 - ☐ Private 仓库时 raw 下载失败 → 提示 "如果仓库是 Private，请使用 scp 或 git pull 手动更新"，不报硬错
@@ -318,7 +319,7 @@
 
 - ☐ README 一行安装命令可被复制粘贴运行
 - ☐ README 显示当前版本号与 SCRIPT_VERSION 常量一致
-- ☐ install.sh 包含 `readonly INSTALLER_VERSION="v1.0.25"`，并与 MANAGER_VERSION / SCRIPT_VERSION 一致
+- ☐ install.sh 包含 `readonly INSTALLER_VERSION="v1.0.26"`，并与 MANAGER_VERSION / SCRIPT_VERSION 一致
 - ☐ CHANGELOG 包含从 v0.1.0 到当前版本的条目
 - ☐ TESTING.md（本文件）与实际行为一致
 

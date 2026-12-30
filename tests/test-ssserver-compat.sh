@@ -5,7 +5,7 @@ manager="${1:-$(dirname "$0")/../ss2022-shadowtls-manager.sh}"
 test_root="$(mktemp -d -t ss2022-compat-test.XXXXXX)"
 trap 'rm -rf -- "$test_root"' EXIT
 for function_name in detect_arch safe_remove_tmpdir ssserver_usable download_release_asset download_shadowsocks_rust \
-    backup_config replace_binary install_ss2022 update_shadowsocks_rust check_and_update_all; do
+    backup_config replace_binary install_ss2022 update_shadowsocks_rust check_component_version check_and_update_all; do
     eval "$(awk -v name="$function_name" '$0 == name "() {" { printing=1 } printing { print } printing && /^}$/ { exit }' "$manager")"
 done
 
