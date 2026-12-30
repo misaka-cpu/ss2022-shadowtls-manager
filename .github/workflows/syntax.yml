@@ -46,6 +46,9 @@ jobs:
       - name: rollback, ownership and update regressions
         run: bash tests/test-stability.sh
 
+      - name: version recovery and manager handoff regression
+        run: bash tests/test-version-recovery.sh
+
       - name: firewall notice regression
         run: bash tests/test-firewall-notice.sh
 

@@ -68,7 +68,7 @@ test_key=AAAAAAAAAAAAAAAAAAAAAA==
 generate_shadowtls_password() { echo test-pass; }
 get_manager_script_path() { echo "$manager"; }
 _fetch_remote_manager_version() { echo "$MANAGER_VERSION"; }
-github_latest_tag() { echo v2; }
+github_latest_tag() { echo v2.0.0; }
 expect_failure() {
     if "$@" > "$log" 2>&1; then echo "unexpected success: $1"; exit 1; fi
     if grep -Eq "unbound variable|command not found" "$log"; then cat "$log"; exit 1; fi
@@ -83,7 +83,7 @@ echo 'PASS: both dependency checks require openssl and tar, not DNS utilities'
 
 ensure_project_dirs
 for bin in "$SS_BINARY" "$STLS_BINARY"; do
-    printf '#!/bin/sh\necho old\n' > "$bin"
+    printf '#!/bin/sh\nif [ "$1" = --version ]; then echo "shadowsocks 1.0.0"; else echo old; fi\n' > "$bin"
     chmod +x "$bin"
 done
 install_ss2022 <<< $'1\n22101\ny\n1\n1' > "$log"
@@ -186,7 +186,7 @@ if grep -q 'open 31111 tcp' "$events"; then exit 1; fi
 echo 'PASS: TCP/UDP ownership checks and firewall prompts match the requested transport'
 
 info_set .ss2022.binary_version '"v1"'
-printf '#!/bin/sh\necho new\n' > "$root/new"
+printf '#!/bin/sh\nif [ "$1" = --version ]; then echo "shadow-tls 2.0.0"; else echo new; fi\n' > "$root/new"
 fail_unit="$SS_SERVICE_NAME"
 rm -f "$root/failed"
 expect_failure replace_binary "$root/new" "$SS_BINARY" v2 .ss2022.binary_version "$SS_SERVICE_NAME"
@@ -204,10 +204,10 @@ expect_failure replace_binary "$root/new" "$SS_BINARY" v2 .ss2022.binary_version
 unset -f mv
 : > "$events"
 printf '#!/bin/sh\nexit 1\n' > "$root/bad"
-expect_failure replace_binary "$root/bad" "$STLS_BINARY" v2 .shadowtls.binary_version "$STLS_SERVICE_NAME"
+expect_failure replace_binary "$root/bad" "$STLS_BINARY" v2.0.0 .shadowtls.binary_version "$STLS_SERVICE_NAME"
 [[ ! -s "$events" && "$("$STLS_BINARY")" == old ]]
-replace_binary "$root/new" "$STLS_BINARY" v2 .shadowtls.binary_version > "$log"
-[[ ! -s "$events" && ! -e "$STLS_SERVICE.active" && "$(info_get .shadowtls.binary_version)" == v2 ]]
+replace_binary "$root/new" "$STLS_BINARY" v2.0.0 .shadowtls.binary_version > "$log"
+[[ ! -s "$events" && ! -e "$STLS_SERVICE.active" && "$(info_get .shadowtls.binary_version)" == v2.0.0 ]]
 echo 'PASS: binary rollback preserves the old version, failed validation and disabled updates cause no restart'
 
 download_release_asset() {
