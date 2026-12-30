@@ -5,10 +5,11 @@ manager="${1:-$(dirname "$0")/../ss2022-shadowtls-manager.sh}"
 test_root="$(mktemp -d -t ss2022-state-test.XXXXXX)"
 trap 'rm -rf -- "$test_root"' EXIT
 for fn in info_get info_set is_ss2022_installed ssserver_usable safe_remove_tmpfile \
+    backup_config apply_config_change rollback_config_change check_ss_port \
     write_ss2022_config write_ss2022_service install_ss2022; do
     eval "$(awk -v name="$fn" '
         $0 == name "() {" { p=1 }
-        p && /<<EOF$/ { heredoc=1 }
+        p && /<<EOF/ { heredoc=1 }
         p { print }
         p && /^EOF$/ { heredoc=0 }
         p && /^}$/ && !heredoc { exit }
@@ -33,7 +34,7 @@ refresh_public_ips() { :; }
 shortcut_installed() { return 0; }
 show_install_result_full() { :; }
 systemctl() { [[ "$1" == daemon-reload ]]; }
-backup_config() { [[ ! -f "$1" ]] || cp "$1" "$1.bak"; }
+check_unit_owner() { return 0; }
 info_set() {
     [[ "$test_fail" != metadata || "$1" != .ss2022.method ]] || return 1
     [[ "$test_fail" != success_flag || "$1:$2" != .ss2022.installed:true ]] || return 1
@@ -63,9 +64,13 @@ reset_case() {
     test_dir="$test_root/$case_count"
     mkdir -p "$test_dir"
     PROJECT_INFO="$test_dir/info.json"
+    PROJECT_BACKUP_DIR="$test_dir/backup"
+    mkdir "$PROJECT_BACKUP_DIR"
     SS_BINARY="$test_dir/ssserver"
     SS_CONFIG="$test_dir/config.json"
     SS_SERVICE="$test_dir/ss2022.service"
+    STLS_SERVICE="$test_dir/shadowtls.service"
+    STLS_ENV="$test_dir/config.env"
     test_fail=""
     expected_before_restart=false
     jq -n --argjson installed "$1" '{ss2022:{installed:$installed,method:"old-method",password:"old-key",public_port:12345},shadowtls:{enabled:false}}' > "$PROJECT_INFO"
@@ -93,6 +98,7 @@ for test_stage in metadata config service restart success_flag; do
     test_fail="$test_stage"
     if install_ss2022 <<< "$new_input" > "$test_dir/log" 2>&1; then exit 1; fi
     assert_not_installed
+    [[ ! -e "$SS_SERVICE" && ! -e "$SS_CONFIG" ]]
 done
 printf 'PASS: metadata/config/service/startup failures cannot claim installation success\n'
 
@@ -114,7 +120,7 @@ cmp "$PROJECT_INFO" "$test_dir/original-info"
 [[ "$(cat "$SS_CONFIG")" == 'old config' && ! -e "$test_dir/events" ]]
 install_ss2022 <<< $'y\n1\n44336\ny\n1' > "$test_dir/log" 2>&1
 is_ss2022_installed
-[[ "$(cat "$SS_CONFIG.bak")" == 'old config' ]]
+[[ "$(cat "$PROJECT_BACKUP_DIR"/change.*/config.json)" == 'old config' ]]
 printf 'PASS: incomplete configuration is protected and backed up after confirmation\n'
 
 reset_case true
@@ -135,6 +141,8 @@ is_ss2022_installed
 test_fail=restart
 if install_ss2022 <<< $'y\n1\n44336\ny\n1' > "$test_dir/log" 2>&1; then exit 1; fi
 is_ss2022_installed
+cmp "$PROJECT_INFO" "$test_dir/original-info"
+[[ "$(cat "$SS_CONFIG")" == 'old config' && "$(cat "$SS_SERVICE")" == 'old unit' ]]
 if grep -q 'SS2022 安装完成' "$test_dir/log"; then exit 1; fi
 test_fail=""
 install_ss2022 <<< $'y\n1\n44336\ny\n1' > "$test_dir/log" 2>&1

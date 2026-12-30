@@ -43,6 +43,9 @@ jobs:
       - name: installation state regression
         run: bash tests/test-install-state.sh
 
+      - name: rollback, ownership and update regressions
+        run: bash tests/test-stability.sh
+
       - name: firewall notice regression
         run: bash tests/test-firewall-notice.sh
 

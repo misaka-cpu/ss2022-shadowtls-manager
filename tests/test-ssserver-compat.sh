@@ -5,11 +5,20 @@ manager="${1:-$(dirname "$0")/../ss2022-shadowtls-manager.sh}"
 test_root="$(mktemp -d -t ss2022-compat-test.XXXXXX)"
 trap 'rm -rf -- "$test_root"' EXIT
 for function_name in detect_arch safe_remove_tmpdir ssserver_usable download_release_asset download_shadowsocks_rust \
-    install_ss2022 update_shadowsocks_rust check_and_update_all; do
+    backup_config replace_binary install_ss2022 update_shadowsocks_rust check_and_update_all; do
     eval "$(awk -v name="$function_name" '$0 == name "() {" { printing=1 } printing { print } printing && /^}$/ { exit }' "$manager")"
 done
 
 SS_BINARY="$test_root/ssserver"
+STLS_SERVICE="$test_root/stls.service"
+STLS_ENV="$test_root/config.env"
+is_shadowtls_installed() { return 1; }
+is_shadowtls_enabled_real() { return 1; }
+managed_unit() { return 0; }
+check_unit_owner() { return 0; }
+SS_SERVICE="$test_root/ss.service"
+check_ss_port() { return 0; }
+apply_config_change() { :; }
 SS_RUST_REPO=shadowsocks/shadowsocks-rust
 SS_SERVICE_NAME=ss2022-test.service
 PROJECT_BACKUP_DIR="$test_root/backup"
@@ -116,7 +125,7 @@ systemctl() { :; }
 check_and_update_all <<< $'y\ny' > "$test_root/log" 2>&1
 grep -q '需修复（ssserver 无法运行）' "$test_root/log"
 ssserver_usable
-cmp "$test_root/original" "$PROJECT_BACKUP_DIR/"*.bak
+for backup in "$PROJECT_BACKUP_DIR/"*.bak; do cmp "$test_root/original" "$backup"; done
 printf 'PASS: one-click update repairs a broken binary even at the latest version\n'
 
 before="$(wc -l < "$test_root/restarts")"

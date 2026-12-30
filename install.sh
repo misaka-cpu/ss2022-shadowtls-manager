@@ -21,7 +21,7 @@
 set -o pipefail
 umask 077
 
-readonly INSTALLER_VERSION="v1.0.24"
+readonly INSTALLER_VERSION="v1.0.25"
 readonly SCRIPT_URL="https://raw.githubusercontent.com/misaka-cpu/ss2022-shadowtls-manager/main/ss2022-shadowtls-manager.sh"
 readonly INSTALL_PATH="/root/ss2022-shadowtls-manager.sh"
 readonly SHORTCUT_PATH="/usr/local/bin/ss2022"
@@ -127,7 +127,7 @@ print_dep_log_tail() {
 }
 
 # 必需命令是否齐全（与主脚本 _required_cmds_missing 保持一致）。
-# 以空格分隔返回用户可读缺失项标签：curl jq xz/xzcat ip ss dig/nslookup
+# 以空格分隔返回用户可读缺失项标签：curl jq xz/xzcat ip ss openssl tar
 required_cmds_missing() {
     local miss=()
     have_cmd curl                           || miss+=(curl)
@@ -135,7 +135,8 @@ required_cmds_missing() {
     { have_cmd xz   || have_cmd xzcat;   }  || miss+=(xz/xzcat)
     have_cmd ip                             || miss+=(ip)
     have_cmd ss                             || miss+=(ss)
-    { have_cmd dig  || have_cmd nslookup; } || miss+=(dig/nslookup)
+    have_cmd openssl                        || miss+=(openssl)
+    have_cmd tar                            || miss+=(tar)
     printf '%s' "${miss[*]}"
 }
 
@@ -152,12 +153,12 @@ print_manual_dep_command() {
     case "${mgr}" in
         dnf|yum)
             printf '  %s makecache && \\\n' "${mgr}"
-            printf '  %s install -y ca-certificates curl jq xz iproute bind-utils\n' "${mgr}"
+            printf '  %s install -y ca-certificates curl jq xz iproute openssl tar\n' "${mgr}"
             ;;
         *)
             cat <<'EOF'
   apt-get update && \
-  apt-get install -y ca-certificates curl jq xz-utils iproute2 dnsutils
+  apt-get install -y ca-certificates curl jq xz-utils iproute2 openssl tar
 EOF
             ;;
     esac
@@ -204,19 +205,19 @@ ensure_bootstrap_deps() {
             printf '正在刷新软件源（最多 30 秒）...\n'
             run_logged_with_timeout 30 "${dep_log}" env DEBIAN_FRONTEND=noninteractive apt-get update || update_rc=$?
             printf '正在安装依赖（最多 90 秒）...\n'
-            run_logged_with_timeout 90 "${dep_log}" env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl jq xz-utils iproute2 dnsutils || rc=$?
+            run_logged_with_timeout 90 "${dep_log}" env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl jq xz-utils iproute2 openssl tar || rc=$?
             ;;
         dnf)
             printf '正在刷新软件源（最多 30 秒）...\n'
             run_logged_with_timeout 30 "${dep_log}" dnf makecache -y || update_rc=$?
             printf '正在安装依赖（最多 90 秒）...\n'
-            run_logged_with_timeout 90 "${dep_log}" dnf install -y ca-certificates curl jq xz iproute bind-utils || rc=$?
+            run_logged_with_timeout 90 "${dep_log}" dnf install -y ca-certificates curl jq xz iproute openssl tar || rc=$?
             ;;
         yum)
             printf '正在刷新软件源（最多 30 秒）...\n'
             run_logged_with_timeout 30 "${dep_log}" yum makecache || update_rc=$?
             printf '正在安装依赖（最多 90 秒）...\n'
-            run_logged_with_timeout 90 "${dep_log}" yum install -y ca-certificates curl jq xz iproute bind-utils || rc=$?
+            run_logged_with_timeout 90 "${dep_log}" yum install -y ca-certificates curl jq xz iproute openssl tar || rc=$?
             ;;
     esac
     printf '\n'
@@ -380,8 +381,8 @@ if [[ -f "${INSTALL_PATH}" ]]; then
         printf '  %s\n\n' "${backup_path}"
     else
         printf '备份旧版本失败。\n' >&2
-        printf '继续覆盖。\n' >&2
-        printf '  %s\n\n' "${backup_path}" >&2
+        printf '已中止覆盖，保留原脚本。\n' >&2
+        exit 1
     fi
 fi
 

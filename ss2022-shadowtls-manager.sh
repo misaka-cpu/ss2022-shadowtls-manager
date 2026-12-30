@@ -18,10 +18,10 @@ umask 077
 # 常量与路径定义（仅允许操作以下路径）
 # -----------------------------------------------------------------------------
 # 项目唯一版本常量；远程升级时从该常量提取版本号
-readonly MANAGER_VERSION="v1.0.24"
+readonly MANAGER_VERSION="v1.0.25"
 # 别名：兼容仍在 v0.1.5 及更早版本的客户端进行远程版本探测（它们 grep SCRIPT_VERSION）
 # 必须使用字面量字符串而非 "${MANAGER_VERSION}"，否则旧版客户端 grep + sed 提取到的是字面 ${MANAGER_VERSION}
-readonly SCRIPT_VERSION="v1.0.24"
+readonly SCRIPT_VERSION="v1.0.25"
 
 # 菜单返回码约定（v0.1.5）：
 #   - 普通返回（默认 0 / 非 10）：调用方按既有规则处理 press_any_key
@@ -191,19 +191,14 @@ detect_arch() {
 }
 
 # -----------------------------------------------------------------------------
-# 依赖检查（v1.0.8 起）：
-#   - 默认不自动调用 apt / dnf；缺失时先询问 [y/N]，回车默认 No
-#   - 用户明确输入 y 才按当前发行版批量安装必需依赖，并在安装后重新检查
-#   - 未选择自动安装时只显示当前系统对应的一行手动修复命令
-#   - 包名按发行版差异给出：xz-utils↔xz、dnsutils↔bind-utils、iproute2↔iproute
-#   - chrony / qrencode / BBR / 防火墙均不在此处处理，保持可选或手动
+# 必需依赖由 install.sh 准备，主菜单只检查命令并给出手动安装提示。
 # -----------------------------------------------------------------------------
 
 # 命令是否可用（封装），避免 grep / which 差异
 _have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
 # 必需命令是否都齐全；以空格分隔返回用户可读的缺失项标签。
-# 标签形式如 "curl"、"jq"、"xz/xzcat"、"dig/nslookup"、"ip"、"ss"，便于一眼看出该装哪个包。
+# 标签形式如 "curl"、"jq"、"xz/xzcat"、"openssl"、"tar"、"ip"、"ss"，便于一眼看出该装哪个包。
 _required_cmds_missing() {
     local miss=()
     _have_cmd curl                            || miss+=(curl)
@@ -211,7 +206,8 @@ _required_cmds_missing() {
     { _have_cmd xz   || _have_cmd xzcat;   }  || miss+=(xz/xzcat)
     _have_cmd ip                              || miss+=(ip)
     _have_cmd ss                              || miss+=(ss)
-    { _have_cmd dig  || _have_cmd nslookup; } || miss+=(dig/nslookup)
+    _have_cmd openssl                         || miss+=(openssl)
+    _have_cmd tar                             || miss+=(tar)
     printf '%s' "${miss[*]}"
 }
 
@@ -240,14 +236,14 @@ _print_current_manual_install_command_plain() {
         debian)
             cat <<'EOF'
   apt-get update && \
-  apt-get install -y ca-certificates curl jq xz-utils iproute2 dnsutils
+  apt-get install -y ca-certificates curl jq xz-utils iproute2 openssl tar
 EOF
             ;;
         rhel)
             mgr="$(_rhel_pkg_mgr_for_dependency_hint)"
             cat <<EOF
   ${mgr} makecache && \\
-  ${mgr} install -y ca-certificates curl jq xz iproute bind-utils
+  ${mgr} install -y ca-certificates curl jq xz iproute openssl tar
 EOF
             ;;
         *)
@@ -255,11 +251,11 @@ EOF
             cat <<EOF
   Debian/Ubuntu:
     apt-get update && \\
-    apt-get install -y ca-certificates curl jq xz-utils iproute2 dnsutils
+    apt-get install -y ca-certificates curl jq xz-utils iproute2 openssl tar
 
   CentOS/RHEL:
     ${mgr} makecache && \\
-    ${mgr} install -y ca-certificates curl jq xz iproute bind-utils
+    ${mgr} install -y ca-certificates curl jq xz iproute openssl tar
 EOF
             ;;
     esac
@@ -341,27 +337,30 @@ EOF
     fi
 }
 
+# 仅配置变更子进程会以局部变量覆盖该路径。
+pending_info=""
+
 # 读取 info.json 中某个字段，失败返回空
 info_get() {
-    local path="$1"
-    if [[ ! -r "${PROJECT_INFO}" ]]; then echo ""; return; fi
-    jq -r "${path} // empty" "${PROJECT_INFO}" 2>/dev/null || echo ""
+    local path="$1" state_file="${pending_info:-${PROJECT_INFO}}"
+    if [[ ! -r "${state_file}" ]]; then echo ""; return; fi
+    jq -r "${path} // empty" "${state_file}" 2>/dev/null || echo ""
 }
 
 # 更新 info.json 中某个字段（值需 JSON 兼容）
 info_set() {
     local path="$1" value="$2"
-    local tmp info_dir
-    info_dir="$(dirname "${PROJECT_INFO}")"
+    local tmp info_dir state_file="${pending_info:-${PROJECT_INFO}}"
+    info_dir="$(dirname "${state_file}")"
     # 临时文件放在 info.json 同目录，使 mv 同文件系统内尽量原子
     if ! tmp="$(mktemp --tmpdir="${info_dir}" info.XXXXXX 2>/dev/null)" \
             || [[ -z "${tmp}" || ! -f "${tmp}" ]]; then
         log_warn "更新 info.json 失败：创建临时文件失败 (${path})"
         return 1
     fi
-    if jq "${path} = ${value}" "${PROJECT_INFO}" > "${tmp}" 2>/dev/null \
-            && mv -f -- "${tmp}" "${PROJECT_INFO}"; then
-        chmod 600 "${PROJECT_INFO}"
+    if jq "${path} = ${value}" "${state_file}" > "${tmp}" 2>/dev/null \
+            && chmod 600 "${tmp}" && mv -fT -- "${tmp}" "${state_file}"; then
+        return 0
     else
         # tmp 路径必在 info.json 同目录（PROJECT_ETC 内），路径前缀校验后再删
         if [[ -n "${tmp}" && -f "${tmp}" && "${tmp}" == "${info_dir}"/* ]]; then
@@ -376,14 +375,14 @@ info_set() {
 # 配置备份
 # -----------------------------------------------------------------------------
 backup_config() {
-    local src="$1"
+    local src="$1" dst
     [[ -e "${src}" ]] || return 0
-    local ts
-    ts="$(date +%Y%m%d-%H%M%S)"
-    local base
-    base="$(basename "${src}")"
-    local dst="${PROJECT_BACKUP_DIR}/${base}.${ts}.bak"
-    cp -a "${src}" "${dst}" && log_info "已备份：${src} -> ${dst}"
+    dst="${2:-${PROJECT_BACKUP_DIR}/${src##*/}.$(date +%Y%m%d-%H%M%S-%N).bak}"
+    if ! cp -a -- "${src}" "${dst}"; then
+        log_error "备份失败，已中止变更：${src}"
+        return 1
+    fi
+    log_info "已备份：${src} -> ${dst}"
 }
 
 # -----------------------------------------------------------------------------
@@ -391,16 +390,19 @@ backup_config() {
 # -----------------------------------------------------------------------------
 is_valid_port() {
     local p="$1"
-    [[ "${p}" =~ ^[0-9]+$ ]] || return 1
+    [[ "${p}" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
     (( p >= 1 && p <= 65535 ))
 }
 
-# 检查端口是否被占用；占用则输出占用进程
-check_port_free() {
-    local port="$1" proto="${2:-tcp}"
-    if _port_in_use "${port}" "${proto}"; then
-        log_warn "端口 ${port}/${proto} 已被占用："
-        _port_occupiers "${port}" "${proto}"
+check_stls_port() {
+    local port="$1"
+    if [[ "${port}" == "$(info_get '.ss2022.local_port')" ]]; then
+        log_error "ShadowTLS 端口不能与 SS2022 后端端口相同"
+        return 1
+    fi
+    if _port_in_use "${port}" tcp && ! _port_occupier_is_project "${port}" tcp "${STLS_SERVICE_NAME}"; then
+        log_warn "端口 ${port}/tcp 已被占用，请选择其它端口"
+        _port_occupiers "${port}" tcp
         return 1
     fi
     return 0
@@ -434,14 +436,61 @@ _port_occupiers() {
     done <<< "${raw}"
 }
 
-# 判断 port/proto 占用者是否为本项目（ssserver / shadow-tls）
+# 只认可由本项目生成且正在使用的 systemd 单元，不按进程名清理。
+managed_unit() {
+    local unit="$1" file fragment
+    case "${unit}" in
+        "${SS_SERVICE_NAME}") file="${SS_SERVICE}" ;;
+        "${STLS_SERVICE_NAME}") file="${STLS_SERVICE}" ;;
+        *) return 1 ;;
+    esac
+    [[ -f "${file}" && ! -L "${file}" ]] || return 1
+    grep -Fq " - managed by ${SCRIPT_NAME}" "${file}" || return 1
+    fragment="$(systemctl show -p FragmentPath --value "${unit}" 2>/dev/null)" || return 1
+    [[ "${fragment}" == "${file}" ]]
+}
+
+# 安装、清理前也检查其它位置的同名单元，避免覆盖或停用无关服务。
+check_unit_owner() {
+    local unit="$1" file="$2" fragment
+    if [[ ! -e "${file}" && ! -L "${file}" ]]; then
+        fragment="$(systemctl show -p FragmentPath --value "${unit}" 2>/dev/null)" || fragment=""
+        if [[ -z "${fragment}" ]] && ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
+            return 0
+        fi
+    elif managed_unit "${unit}"; then
+        return 0
+    fi
+    log_error "无法确认 ${unit} 归属，已中止操作"
+    return 1
+}
+
+# 重用自己的监听端口时，每个占用者都必须是该单元的主进程。
 _port_occupier_is_project() {
-    local port="$1" proto="${2:-tcp}"
-    command -v ss >/dev/null 2>&1 || return 1
-    local cmd raw
-    if [[ "${proto}" == "udp" ]]; then cmd="ss -lunp"; else cmd="ss -ltnp"; fi
-    raw="$(${cmd} 2>/dev/null | awk -v p=":${port}" 'NR>1 && $4 ~ p"$" {print}')"
-    [[ "${raw}" == *'"ssserver"'* ]] || [[ "${raw}" == *'"shadow-tls"'* ]]
+    local port="$1" proto="$2" unit="$3" pid rows line options=-ltnp
+    managed_unit "${unit}" || return 1
+    pid="$(systemctl show -p MainPID --value "${unit}" 2>/dev/null)" || return 1
+    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ "${proto}" == udp ]] && options=-lunp
+    rows="$(ss -H "${options}" "sport = :${port}" 2>/dev/null)" || return 1
+    [[ -n "${rows}" ]] || return 1
+    while IFS= read -r line; do
+        [[ "${line}" == *"pid=${pid},"* ]] || return 1
+        [[ "${line//pid=${pid},/}" != *pid=* ]] || return 1
+    done <<< "${rows}"
+}
+
+check_ss_port() {
+    local port="$1" mode="$2" proto
+    for proto in tcp udp; do
+        [[ "${mode}" == tcp_and_udp || "${mode}" == "${proto}_only" ]] || continue
+        if _port_in_use "${port}" "${proto}" && ! _port_occupier_is_project "${port}" "${proto}" "${SS_SERVICE_NAME}"; then
+            log_warn "端口 ${port}/${proto} 已被占用，请选择其它端口"
+            _port_occupiers "${port}" "${proto}"
+            return 1
+        fi
+    done
+    return 0
 }
 
 # 等待端口在 wait_sec 秒内释放；释放返回 0，否则打印占用者并返回 1
@@ -457,60 +506,22 @@ wait_port_free() {
     return 1
 }
 
-# 列出本项目残留进程（去重 pid + 进程命令行）
-# 参数 kind: ssserver | shadow-tls
-check_project_processes() {
-    local kind="$1" bin
-    case "${kind}" in
-        ssserver)   bin="${SS_BINARY}" ;;
-        shadow-tls) bin="${STLS_BINARY}" ;;
-        *) return 1 ;;
-    esac
-    {
-        if command -v pgrep >/dev/null 2>&1; then
-            pgrep -af -- "${bin}"        2>/dev/null
-            pgrep -af -- "(^|/)${kind}( |$)" 2>/dev/null
-        else
-            ps -eo pid,args 2>/dev/null \
-              | awk -v b="${bin}" -v k="${kind}" '
-                  $0 ~ "(^|[ /])"b"([ ]|$)" || $0 ~ "(^|/)"k"([ ]|$)" {print}
-                ' \
-              | grep -v 'awk -v ' || true
-        fi
-    } | awk '!seen[$1]++'
+# 由 systemd 处理本单元的进程组。无法确认归属时不停止服务，不发送进程信号。
+stop_managed_unit() {
+    local unit="$1" file="$2"
+    check_unit_owner "${unit}" "${file}" || return 1
+    [[ -f "${file}" ]] || return 0
+    if ! systemctl disable --now "${unit}" || systemctl is-active --quiet "${unit}"; then
+        log_error "停止 ${unit} 失败，已中止清理"
+        return 1
+    fi
+    log_info "已停止并禁用：${unit}"
 }
 
-# 强力停止本项目两个服务并清理残留进程（TERM → 等 2s → KILL）
 stop_project_services_strict() {
-    local svc
-    for svc in "${STLS_SERVICE_NAME}" "${SS_SERVICE_NAME}"; do
-        if systemctl list-unit-files 2>/dev/null | grep -q "^${svc}"; then
-            systemctl disable --now "${svc}" >/dev/null 2>&1 || true
-            log_info "已停止并禁用：${svc}"
-        else
-            log_info "跳过（不存在）：${svc}"
-        fi
-    done
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl reset-failed "${SS_SERVICE_NAME}" "${STLS_SERVICE_NAME}" >/dev/null 2>&1 || true
-
-    local kind pids still
-    for kind in ssserver shadow-tls; do
-        pids="$(check_project_processes "${kind}" | awk '{print $1}' | sort -u | xargs)"
-        [[ -z "${pids}" ]] && continue
-        log_warn "${kind} 残留进程，将先 TERM 后 KILL：${pids}"
-        # shellcheck disable=SC2086
-        kill -TERM ${pids} 2>/dev/null || true
-        sleep 2
-        still="$(check_project_processes "${kind}" | awk '{print $1}' | sort -u | xargs)"
-        if [[ -n "${still}" ]]; then
-            log_warn "${kind} TERM 后仍存在，发送 KILL：${still}"
-            # shellcheck disable=SC2086
-            kill -KILL ${still} 2>/dev/null || true
-            sleep 1
-        fi
-        log_ok "${kind} 残留进程已清理"
-    done
+    check_unit_owner "${SS_SERVICE_NAME}" "${SS_SERVICE}" || return 1
+    stop_managed_unit "${STLS_SERVICE_NAME}" "${STLS_SERVICE}" || return 1
+    stop_managed_unit "${SS_SERVICE_NAME}" "${SS_SERVICE}" || return 1
 }
 
 # 综合判定 SS2022 是否真正已安装（info + 配置 + service + 二进制 均在）
@@ -525,7 +536,7 @@ is_ss2022_installed() {
 # 综合判定 ShadowTLS 是否真正已安装
 is_shadowtls_installed() {
     [[ "$(info_get '.shadowtls.installed')" == "true" ]] || return 1
-    [[ -f "${STLS_SERVICE}" ]] || return 1
+    [[ -f "${STLS_SERVICE}" && -f "${STLS_ENV}" ]] || return 1
     [[ -x "${STLS_BINARY}" ]]  || return 1
     return 0
 }
@@ -533,7 +544,6 @@ is_shadowtls_installed() {
 # 综合判定 ShadowTLS 是否真正在启用状态
 is_shadowtls_enabled_real() {
     is_shadowtls_installed || return 1
-    [[ -f "${STLS_ENV}" ]] || return 1
     [[ "$(info_get '.shadowtls.enabled')" == "true" ]] || return 1
     return 0
 }
@@ -747,6 +757,57 @@ ssserver_usable() {
     [[ -x "${SS_BINARY}" ]] && "${SS_BINARY}" --version >/dev/null 2>&1
 }
 
+shadowtls_usable() {
+    [[ -x "${STLS_BINARY}" ]] && "${STLS_BINARY}" --help >/dev/null 2>&1
+}
+
+# 先在目标目录验证新文件，旧进程在整个下载和验证阶段保持运行。
+replace_binary() {
+    local src="$1" target="$2" version="$3" key="$4" unit="${5:-}"
+    local stage backup="" probe=--version output
+    if [[ -L "${target}" || ( -e "${target}" && ! -f "${target}" ) ]]; then
+        log_error "不是普通文件，拒绝覆盖：${target}"
+        return 1
+    fi
+    stage="$(mktemp "${target}.XXXXXX")" || return 1
+    if ! install -m 0755 "${src}" "${stage}"; then
+        rm -f -- "${stage}"
+        log_error "写入失败：${target}"
+        return 1
+    fi
+    if [[ "${key}" == .shadowtls.binary_version ]]; then probe=--help; fi
+    if ! output="$("${stage}" "${probe}" 2>&1)"; then
+        rm -f -- "${stage}"
+        log_error "下载的 ${target##*/} 无法在当前系统运行，未替换已有二进制"
+        printf '%s\n' "${output}"
+        return 1
+    fi
+    if [[ -f "${target}" ]]; then
+        backup="${PROJECT_BACKUP_DIR}/${target##*/}.$(date +%Y%m%d-%H%M%S-%N).bak"
+        backup_config "${target}" "${backup}" || { rm -f -- "${stage}"; return 1; }
+    fi
+    if ! mv -fT -- "${stage}" "${target}"; then
+        rm -f -- "${stage}"
+        log_error "替换失败：${target}"
+        return 1
+    fi
+    if { [[ -z "${unit}" ]] || restart_service "${unit}"; } && info_set "${key}" "\"${version}\""; then
+        log_ok "已安装：${target} (${version})"
+        return 0
+    fi
+
+    log_error "启动或保存版本失败，正在恢复原二进制"
+    if [[ -z "${backup}" ]]; then
+        rm -f -- "${target}"
+    elif ! install -m 0755 "${backup}" "${stage}" || ! mv -fT -- "${stage}" "${target}"; then
+        rm -f -- "${stage}"
+        log_error "恢复失败，请手动恢复备份：${backup}"
+    elif [[ -n "${unit}" ]]; then
+        restart_service "${unit}" || log_error "旧版本恢复后仍无法运行：${unit}"
+    fi
+    return 1
+}
+
 # 发布文件下载：同一次安装内保留部分文件重试，不跨安装保存缓存。
 download_release_asset() {
     local url="$1" dest="$2" attempt rc http_code
@@ -810,21 +871,10 @@ download_shadowsocks_rust() {
         safe_remove_tmpdir "${tmpdir}"
         return 1
     fi
-    local version_output
-    if ! version_output="$("${tmpdir}/ssserver" --version 2>&1)"; then
-        log_error "下载的 ssserver 无法在当前系统运行，未替换已有二进制"
-        printf '%s\n' "${version_output}"
-        safe_remove_tmpdir "${tmpdir}"
-        return 1
-    fi
-    if ! install -m 0755 "${tmpdir}/ssserver" "${SS_BINARY}"; then
-        log_error "写入 ssserver 失败：${SS_BINARY}"
-        safe_remove_tmpdir "${tmpdir}"
-        return 1
-    fi
+    local rc=0
+    replace_binary "${tmpdir}/ssserver" "${SS_BINARY}" "${version}" .ss2022.binary_version "${2:-}" || rc=$?
     safe_remove_tmpdir "${tmpdir}"
-    log_ok "已安装：${SS_BINARY}"
-    info_set ".ss2022.binary_version" "\"${version}\""
+    return "${rc}"
 }
 
 # 下载 shadow-tls 二进制
@@ -858,13 +908,10 @@ download_shadowtls() {
         safe_remove_tmpfile "${tmpfile}"
         return 1
     fi
-    install -m 0755 "${tmpfile}" "${STLS_BINARY}"
+    local rc=0
+    replace_binary "${tmpfile}" "${STLS_BINARY}" "${version}" .shadowtls.binary_version "${2:-}" || rc=$?
     safe_remove_tmpfile "${tmpfile}"
-    if ! "${STLS_BINARY}" --help >/dev/null 2>&1; then
-        log_warn "shadow-tls --help 测试失败，二进制可能不兼容当前系统"
-    fi
-    log_ok "已安装：${STLS_BINARY}"
-    info_set ".shadowtls.binary_version" "\"${version}\""
+    return "${rc}"
 }
 
 # -----------------------------------------------------------------------------
@@ -904,8 +951,115 @@ shadowtls_listen_address() {
     esac
 }
 
+# 只在子进程的临时 info.json 上写入参数。先备份全部受影响的文件，
+# 最后一次重启成功后才提交；失败则恢复原文件、开机设置和运行状态。
+apply_config_change() {
+    (
+        local action="$1" pending_info snapshot file unit
+        shift
+        local -a files=() units=() touched=()
+        local -A running=() enabled=()
+        if [[ "${action}" != enable && "${action}" != disable && "$(info_get '.shadowtls.enabled')" == true ]]; then
+            if ! is_shadowtls_enabled_real; then
+                log_error "ShadowTLS 安装不完整，请先修复或停用"
+                return 1
+            fi
+            case "${action}" in
+                backend|install) files+=("${STLS_ENV}"); units+=("${STLS_SERVICE_NAME}") ;;
+                listen) action=stls ;;
+            esac
+        fi
+        case "${action}" in
+            stls) files+=("${STLS_ENV}"); units+=("${STLS_SERVICE_NAME}") ;;
+            ss|backend|install|listen|enable|disable)
+                files+=("${SS_CONFIG}")
+                units=("${SS_SERVICE_NAME}" "${units[@]}")
+                case "${action}" in
+                    install) files+=("${SS_SERVICE}") ;;
+                    enable) files+=("${STLS_ENV}" "${STLS_SERVICE}"); units+=("${STLS_SERVICE_NAME}") ;;
+                    disable) units=("${STLS_SERVICE_NAME}" "${SS_SERVICE_NAME}") ;;
+                esac
+                ;;
+            *) return 1 ;;
+        esac
+        for unit in "${units[@]}"; do
+            file="${SS_SERVICE}"
+            [[ "${unit}" == "${SS_SERVICE_NAME}" ]] || file="${STLS_SERVICE}"
+            check_unit_owner "${unit}" "${file}" || return 1
+            if systemctl is-active --quiet "${unit}"; then running[$unit]=1; fi
+            if systemctl is-enabled --quiet "${unit}" 2>/dev/null; then enabled[$unit]=1; fi
+        done
+
+        pending_info="$(mktemp "${PROJECT_INFO}.XXXXXX")" || return 1
+        trap 'rm -f -- "$pending_info"' EXIT
+        cp -- "${PROJECT_INFO}" "${pending_info}" || return 1
+        while (( $# )); do
+            info_set "$1" "$2" || return 1
+            shift 2
+        done
+        if [[ "${action}" == install ]]; then
+            set_listen_mode_interactive || return 1
+        fi
+        snapshot="$(mktemp -d "${PROJECT_BACKUP_DIR}/change.XXXXXXXX")" || return 1
+        for file in "${files[@]}"; do
+            if [[ -L "${file}" || ( -e "${file}" && ! -f "${file}" ) ]]; then
+                log_error "不是普通文件，拒绝覆盖：${file}"
+                return 1
+            fi
+            backup_config "${file}" "${snapshot}/${file##*/}" || return 1
+        done
+
+        trap 'rollback_config_change; rm -f -- "$pending_info"' EXIT
+        for file in "${files[@]}"; do
+            case "${file}" in
+                "${SS_CONFIG}") write_ss2022_config || return 1 ;;
+                "${SS_SERVICE}") write_ss2022_service || return 1 ;;
+                "${STLS_ENV}") write_shadowtls_env || return 1 ;;
+                "${STLS_SERVICE}") write_shadowtls_service || return 1 ;;
+            esac
+        done
+        for unit in "${units[@]}"; do
+            touched+=("${unit}")
+            if [[ "${action}" == disable && "${unit}" == "${STLS_SERVICE_NAME}" ]]; then
+                stop_managed_unit "${unit}" "${STLS_SERVICE}" || return 1
+            else
+                restart_service "${unit}" || return 1
+            fi
+        done
+        if [[ "${action}" == install ]]; then
+            info_set .ss2022.installed true || return 1
+        fi
+        mv -fT -- "${pending_info}" "${PROJECT_INFO}" || return 1
+        trap - EXIT
+    )
+}
+
+# 由 apply_config_change 的 EXIT trap 调用，共享本次变更的局部快照。
+rollback_config_change() {
+    local file unit failed=0
+    log_warn "变更失败，正在恢复原配置"
+    for unit in "${touched[@]}"; do
+        if [[ -z "${running[$unit]:-}" ]]; then systemctl stop "${unit}" || failed=1; fi
+        if [[ -z "${enabled[$unit]:-}" ]]; then systemctl disable "${unit}" || failed=1; fi
+    done
+    for file in "${files[@]}"; do
+        if [[ -f "${snapshot}/${file##*/}" ]]; then
+            cp -af -- "${snapshot}/${file##*/}" "${file}" || failed=1
+        else
+            rm -f -- "${file}" || failed=1
+        fi
+    done
+    systemctl daemon-reload || failed=1
+    for unit in "${touched[@]}"; do
+        if [[ -n "${enabled[$unit]:-}" ]]; then systemctl enable "${unit}" || failed=1; fi
+        if [[ -n "${running[$unit]:-}" ]]; then
+            systemctl restart "${unit}" && systemctl is-active --quiet "${unit}" || failed=1
+        fi
+    done
+    if (( failed )); then log_error "恢复不完整，请检查服务及备份：${snapshot}"; fi
+}
+
 write_ss2022_config() {
-    backup_config "${SS_CONFIG}"
     local method password port mode listen
     method="$(info_get '.ss2022.method')"
     password="$(info_get '.ss2022.password')"
@@ -924,7 +1078,7 @@ write_ss2022_config() {
         log_error "创建临时文件失败"
         return 1
     fi
-    cat > "${tmp}" <<EOF
+    cat > "${tmp}" <<EOF || { safe_remove_tmpfile "${tmp}"; return 1; }
 {
     "server": "${listen}",
     "server_port": ${port},
@@ -951,7 +1105,6 @@ EOF
 }
 
 write_shadowtls_env() {
-    backup_config "${STLS_ENV}"
     local stls_listen stls_port stls_password tls_domain tls_port ss_local_port
     stls_listen="$(shadowtls_listen_address)"
     stls_port="$(info_get '.shadowtls.port')"
@@ -970,7 +1123,7 @@ write_shadowtls_env() {
         log_error "创建临时文件失败"
         return 1
     fi
-    cat > "${tmp}" <<EOF
+    cat > "${tmp}" <<EOF || { safe_remove_tmpfile "${tmp}"; return 1; }
 # shadow-tls 运行环境变量（由 ${SCRIPT_NAME} 生成）
 LISTEN_ADDR=${stls_listen}:${stls_port}
 SERVER_ADDR=${server_target}
@@ -978,19 +1131,18 @@ TLS_NAMES=${tls_domain}:${tls_port}
 PASSWORD=${stls_password}
 RUST_LOG=info
 EOF
-    install -m 0600 "${tmp}" "${STLS_ENV}"
+    install -m 0600 "${tmp}" "${STLS_ENV}" || { safe_remove_tmpfile "${tmp}"; return 1; }
     safe_remove_tmpfile "${tmp}"
     log_ok "已写入 ShadowTLS 环境配置：${STLS_ENV}"
 }
 
 write_ss2022_service() {
-    backup_config "${SS_SERVICE}"
     local tmp
     if ! tmp="$(mktemp -t ss2022-svc.XXXXXX 2>/dev/null)" || [[ -z "${tmp}" || ! -f "${tmp}" ]]; then
         log_error "创建临时文件失败"
         return 1
     fi
-    cat > "${tmp}" <<EOF
+    cat > "${tmp}" <<EOF || { safe_remove_tmpfile "${tmp}"; return 1; }
 [Unit]
 Description=Shadowsocks 2022 (ssserver) - managed by ${SCRIPT_NAME}
 After=network-online.target
@@ -1013,18 +1165,16 @@ EOF
         return 1
     fi
     safe_remove_tmpfile "${tmp}"
-    systemctl daemon-reload >/dev/null 2>&1 || true
     log_ok "已写入 systemd：${SS_SERVICE}"
 }
 
 write_shadowtls_service() {
-    backup_config "${STLS_SERVICE}"
     local tmp
     if ! tmp="$(mktemp -t ss2022-stlssvc.XXXXXX 2>/dev/null)" || [[ -z "${tmp}" || ! -f "${tmp}" ]]; then
         log_error "创建临时文件失败"
         return 1
     fi
-    cat > "${tmp}" <<EOF
+    cat > "${tmp}" <<EOF || { safe_remove_tmpfile "${tmp}"; return 1; }
 [Unit]
 Description=ShadowTLS v3 server - managed by ${SCRIPT_NAME}
 After=network-online.target ${SS_SERVICE_NAME}
@@ -1042,9 +1192,8 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 EOF
-    install -m 0644 "${tmp}" "${STLS_SERVICE}"
+    install -m 0644 "${tmp}" "${STLS_SERVICE}" || { safe_remove_tmpfile "${tmp}"; return 1; }
     safe_remove_tmpfile "${tmp}"
-    systemctl daemon-reload >/dev/null 2>&1 || true
     log_ok "已写入 systemd：${STLS_SERVICE}"
 }
 
@@ -1053,9 +1202,7 @@ EOF
 # -----------------------------------------------------------------------------
 restart_service() {
     local name="$1"
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable "${name}" >/dev/null 2>&1 || true
-    if systemctl restart "${name}"; then
+    if systemctl daemon-reload && managed_unit "${name}" && systemctl enable "${name}" && systemctl restart "${name}"; then
         sleep 1
         if systemctl is-active --quiet "${name}"; then
             log_ok "${name} 已运行"
@@ -1071,22 +1218,26 @@ restart_service() {
 
 stop_service() {
     local name="$1"
-    systemctl stop "${name}" >/dev/null 2>&1 || true
-    systemctl is-active --quiet "${name}" && log_warn "${name} 仍在运行" || log_ok "${name} 已停止"
+    if managed_unit "${name}" && systemctl stop "${name}" && ! systemctl is-active --quiet "${name}"; then
+        log_ok "${name} 已停止"
+    else
+        log_error "无法确认服务归属或停止失败：${name}"
+        return 1
+    fi
 }
 
 start_service() {
     local name="$1"
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable "${name}" >/dev/null 2>&1 || true
-    systemctl start "${name}" >/dev/null 2>&1
-    sleep 1
-    if systemctl is-active --quiet "${name}"; then
-        log_ok "${name} 已启动"
-    else
-        log_error "${name} 启动失败"
-        systemctl status "${name}" --no-pager 2>&1 | sed -n '1,20p'
+    if managed_unit "${name}" && systemctl daemon-reload && systemctl enable "${name}" && systemctl start "${name}"; then
+        sleep 1
+        if systemctl is-active --quiet "${name}"; then
+            log_ok "${name} 已启动"
+            return 0
+        fi
     fi
+    log_error "无法确认服务归属或启动失败：${name}"
+    systemctl status "${name}" --no-pager 2>&1 | sed -n '1,20p'
+    return 1
 }
 
 status_service() {
@@ -1220,6 +1371,12 @@ open_firewall_port() {
     esac
 }
 
+suggest_close_ss_port() {
+    local port="$1" mode="$2"
+    if [[ "${mode}" != udp_only ]]; then suggest_close_port "${port}" tcp; fi
+    if [[ "${mode}" != tcp_only ]]; then suggest_close_port "${port}" udp; fi
+}
+
 suggest_close_port() {
     local port="$1" proto="${2:-tcp}"
     local fw
@@ -1270,6 +1427,7 @@ install_ss2022() {
         read -r -p "是否继续? [y/N]: " ans
         [[ "${ans}" =~ ^[Yy]$ ]] || { log_info "已取消"; return; }
     fi
+    check_unit_owner "${SS_SERVICE_NAME}" "${SS_SERVICE}" || return 1
     if (( ! was_installed )); then
         info_set ".ss2022.installed" "false" || return 1
     fi
@@ -1288,36 +1446,10 @@ install_ss2022() {
 
     # 端口
     local port
-    while :; do
-        read -r -p "请输入 SS2022 监听端口 [默认随机 20000-60000]: " port
-        if [[ -z "${port}" ]]; then
-            port=$(( (RANDOM % 40000) + 20000 ))
-        fi
-        if ! is_valid_port "${port}"; then
-            log_error "端口非法"; continue
-        fi
-        if _port_in_use "${port}" tcp; then
-            log_warn "端口 ${port}/tcp 当前被占用："
-            _port_occupiers "${port}" tcp
-            # 占用者是本项目残留 → 提示清理
-            if _port_occupier_is_project "${port}" tcp; then
-                log_warn "检测到旧 ssserver / shadow-tls 残留进程，可能是上次卸载未清理干净。"
-                read -r -p "是否清理本项目残留进程? [y/N]: " a
-                if [[ "${a}" =~ ^[Yy]$ ]]; then
-                    stop_project_services_strict
-                    if ! _port_in_use "${port}" tcp; then
-                        log_ok "端口 ${port} 已释放"
-                        break
-                    fi
-                    log_warn "清理后端口仍被占用，请输入其它端口"
-                    continue
-                fi
-            fi
-            log_info "请输入其它端口，或先在外部清理占用进程"
-            continue
-        fi
-        break
-    done
+    read -r -p "请输入 SS2022 监听端口 [默认随机 20000-60000]: " port || return 1
+    if [[ -z "${port}" ]]; then
+        port=$(( (RANDOM % 40000) + 20000 ))
+    fi
 
     # 密码
     local password
@@ -1340,6 +1472,10 @@ install_ss2022() {
         password="$(generate_ss2022_password "${method}")"
     fi
     [[ -z "${password}" ]] && { log_error "密码生成失败"; return 1; }
+    if [[ "${password}" == "$(info_get '.shadowtls.password')" ]]; then
+        log_error "SS2022 密码不可与 ShadowTLS 密码相同"
+        return 1
+    fi
 
     # mode（UDP 模式）
     echo "请选择 SS2022 转发模式："
@@ -1354,6 +1490,26 @@ install_ss2022() {
         *) mode="tcp_and_udp" ;;
     esac
 
+    local frontend_port=""
+    if [[ "$(info_get '.shadowtls.enabled')" == true ]]; then
+        if [[ "${mode}" == udp_only ]]; then
+            log_error "ShadowTLS 后端必须支持 TCP"
+            return 1
+        fi
+        frontend_port="$(info_get '.shadowtls.port')"
+        [[ "${mode}" != tcp_and_udp ]] || log_warn "启用 ShadowTLS 时 UDP 仅监听本机"
+    fi
+    while :; do
+        if ! is_valid_port "${port}"; then
+            log_error "端口非法"
+        elif [[ "${port}" == "${frontend_port}" ]]; then
+            log_warn "端口不能与 ShadowTLS 相同"
+        elif check_ss_port "${port}" "${mode}"; then
+            break
+        fi
+        read -r -p "请输入其它端口: " port || return 1
+    done
+
     # 先确保二进制可用；下载失败时不覆盖之前保存的节点参数。
     if ! ssserver_usable; then
         [[ -e "${SS_BINARY}" ]] && log_warn "已有 ssserver 无法运行，将重新下载兼容的 musl 版本"
@@ -1362,32 +1518,12 @@ install_ss2022() {
         log_info "ssserver 已存在，跳过下载（可通过主菜单「一键检查更新」更新）"
     fi
 
-    # 监听模式与待安装参数；首次安装成功前保持 installed=false。
-    set_listen_mode_interactive
-    info_set ".ss2022.method"      "\"${method}\"" || return 1
-    info_set ".ss2022.password"    "$(jq -nr --arg v "${password}" '$v|tojson')" || return 1
-    info_set ".ss2022.public_port" "${port}" || return 1
-    info_set ".ss2022.local_port"  "${port}" || return 1
-    info_set ".ss2022.mode"        "\"${mode}\"" || return 1
-
-    write_ss2022_config || return 1
-    write_ss2022_service || return 1
-
-    # 防火墙
-    local stls_enabled
-    stls_enabled="$(info_get '.shadowtls.enabled')"
-    if [[ "${stls_enabled}" != "true" ]]; then
-        case "${mode}" in
-            tcp_only)    open_firewall_port "${port}" tcp ;;
-            udp_only)    open_firewall_port "${port}" udp ;;
-            tcp_and_udp) open_firewall_port "${port}" tcp_and_udp ;;
-        esac
-    fi
-
-    restart_service "${SS_SERVICE_NAME}" || return 1
-    if ! info_set ".ss2022.installed" "true"; then
-        log_error "服务已启动，但保存安装状态失败，请检查状态文件权限与磁盘空间"
-        return 1
+    apply_config_change install \
+        .ss2022.method "\"${method}\"" .ss2022.password "\"${password}\"" \
+        .ss2022.public_port "${port}" .ss2022.local_port "${port}" \
+        .ss2022.mode "\"${mode}\"" || return 1
+    if [[ "$(info_get '.shadowtls.enabled')" != true ]]; then
+        open_firewall_port "${port}" "${mode%_only}"
     fi
     refresh_public_ips
     log_ok "SS2022 安装完成"
@@ -1425,7 +1561,7 @@ uninstall_ss2022() {
         case "${dep_choice}" in
             2)
                 log_info "先进入 ShadowTLS 卸载流程..."
-                uninstall_shadowtls
+                uninstall_shadowtls || return 1
                 if [[ "$(info_get '.shadowtls.installed')" == "true" ]]; then
                     log_warn "ShadowTLS 仍处于已安装状态，取消 SS2022 卸载以避免悬空"
                     return
@@ -1445,13 +1581,14 @@ uninstall_ss2022() {
     echo "  ${SS_DIR}（仅当为空）"
     read -r -p "请输入 YES 确认删除： " ans
     [[ "${ans}" == "YES" ]] || { log_info "已取消"; return; }
-    systemctl disable --now "${SS_SERVICE_NAME}" >/dev/null 2>&1 || true
-    [[ -f "${SS_SERVICE}" ]] && backup_config "${SS_SERVICE}" && rm -f "${SS_SERVICE}"
-    [[ -f "${SS_CONFIG}" ]]  && backup_config "${SS_CONFIG}"  && rm -f "${SS_CONFIG}"
-    [[ -x "${SS_BINARY}" ]]  && rm -f "${SS_BINARY}"
+    backup_config "${SS_SERVICE}" || return 1
+    backup_config "${SS_CONFIG}" || return 1
+    stop_managed_unit "${SS_SERVICE_NAME}" "${SS_SERVICE}" || return 1
+    rm -f -- "${SS_SERVICE}" "${SS_CONFIG}" "${SS_BINARY}" || return 1
     rmdir "${SS_DIR}" 2>/dev/null || true
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    info_set ".ss2022.installed" "false"
+    systemctl daemon-reload || return 1
+    info_set .ss2022.installed false || return 1
+    info_set .ss2022.binary_version null || return 1
     log_ok "SS2022 已卸载"
 }
 
@@ -1478,7 +1615,7 @@ test_tls13_domain() {
 
 enable_shadowtls() {
     log_step "启用 ShadowTLS v3"
-    if [[ "$(info_get '.ss2022.installed')" != "true" ]]; then
+    if ! is_ss2022_installed; then
         log_error "请先安装 SS2022"; return 1
     fi
     if ! install_dependencies; then
@@ -1488,7 +1625,8 @@ enable_shadowtls() {
     ensure_project_dirs
     hint_time_before_install
 
-    if [[ ! -x "${STLS_BINARY}" ]]; then
+    check_unit_owner "${STLS_SERVICE_NAME}" "${STLS_SERVICE}" || return 1
+    if ! shadowtls_usable; then
         download_shadowtls "" || { log_error "shadow-tls 安装失败"; return 1; }
     else
         log_info "shadow-tls 已存在，跳过下载（可通过主菜单「一键检查更新」更新）"
@@ -1497,28 +1635,10 @@ enable_shadowtls() {
     # 端口
     local stls_port
     while :; do
-        read -r -p "请输入 ShadowTLS 公网端口 [默认 8443，常见 443/8443/2053/2087]: " stls_port
+        read -r -p "请输入 ShadowTLS 公网端口 [默认 8443，常见 443/8443/2053/2087]: " stls_port || return 1
         [[ -z "${stls_port}" ]] && stls_port=8443
         is_valid_port "${stls_port}" || { log_error "端口非法"; continue; }
-        if _port_in_use "${stls_port}" tcp; then
-            log_warn "端口 ${stls_port}/tcp 当前被占用："
-            _port_occupiers "${stls_port}" tcp
-            if _port_occupier_is_project "${stls_port}" tcp; then
-                log_warn "检测到旧 shadow-tls / ssserver 残留进程，可能是上次卸载未清理干净。"
-                read -r -p "是否清理本项目残留进程? [y/N]: " a
-                if [[ "${a}" =~ ^[Yy]$ ]]; then
-                    stop_project_services_strict
-                    if ! _port_in_use "${stls_port}" tcp; then
-                        log_ok "端口 ${stls_port} 已释放"
-                        break
-                    fi
-                    log_warn "清理后端口仍被占用，请输入其它端口"
-                    continue
-                fi
-            fi
-            log_info "请输入其它端口，或先在外部清理占用进程"
-            continue
-        fi
+        check_stls_port "${stls_port}" || continue
         break
     done
 
@@ -1545,6 +1665,7 @@ enable_shadowtls() {
     ss_password="$(info_get '.ss2022.password')"
     while :; do
         stls_password="$(generate_shadowtls_password)"
+        [[ -n "${stls_password}" ]] || { log_error "密码生成失败"; return 1; }
         [[ "${stls_password}" != "${ss_password}" ]] && break
     done
     read -r -p "是否自定义 ShadowTLS 密码? [y/N]: " ans
@@ -1567,48 +1688,30 @@ enable_shadowtls() {
         ss_local_port="$(info_get '.ss2022.public_port')"
     fi
 
-    # 提示 UDP 处理
-    cat <<EOF
-
-${C_YELLOW}[UDP 提示]${C_RESET} ShadowTLS 主要处理 TCP。启用后建议：
-  - 默认推荐 SS2022 改为 tcp_only
-  - 若需 UDP，可在「高级设置 → UDP / BBR 设置」中选择保留单独 UDP 公网端口
-  - 不建议依赖 UDP over TCP（性能/兼容性风险）
-EOF
+    local mode old_mode old_pub_port
+    old_mode="$(info_get '.ss2022.mode')"
+    old_pub_port="$(info_get '.ss2022.public_port')"
+    mode="${old_mode}"
+    log_info "ShadowTLS 仅转发 TCP。启用后 SS2022 只监听本机，保留 UDP 也不能通过公网直连。"
     read -r -p "是否将 SS2022 切换为 tcp_only? [Y/n]: " ans
     if [[ ! "${ans}" =~ ^[Nn]$ ]]; then
-        info_set ".ss2022.mode" "\"tcp_only\""
+        mode=tcp_only
+    elif [[ "${mode}" == udp_only ]]; then
+        log_error "ShadowTLS 后端必须支持 TCP"
+        return 1
     fi
+    check_ss_port "${ss_local_port}" "${mode}" || return 1
+    apply_config_change enable \
+        .shadowtls.enabled true .shadowtls.installed true .shadowtls.port "${stls_port}" \
+        .shadowtls.password "$(jq -nr --arg v "${stls_password}" '$v|tojson')" \
+        .shadowtls.tls_domain "\"${domain}\"" .shadowtls.tls_port 443 \
+        .ss2022.local_port "${ss_local_port}" .ss2022.mode "\"${mode}\"" || return 1
 
-    # 备份旧端口防火墙规则提示
-    local old_pub_port
-    old_pub_port="$(info_get '.ss2022.public_port')"
-
-    # 更新状态
-    info_set ".shadowtls.enabled"    "true"
-    info_set ".shadowtls.installed"  "true"
-    info_set ".shadowtls.port"       "${stls_port}"
-    info_set ".shadowtls.password"   "$(jq -nr --arg v "${stls_password}" '$v|tojson')"
-    info_set ".shadowtls.tls_domain" "\"${domain}\""
-    info_set ".shadowtls.tls_port"   "443"
-    info_set ".ss2022.local_port"    "${ss_local_port}"
-
-    # 写配置并重启
-    write_ss2022_config    || return 1
-    write_shadowtls_env    || return 1
-    write_ss2022_service
-    write_shadowtls_service
-
-    # 防火墙：放行 ShadowTLS 端口，建议关掉旧 SS2022 公网端口
     open_firewall_port "${stls_port}" tcp
-    if [[ -n "${old_pub_port}" && "${old_pub_port}" != "0" && "${old_pub_port}" != "${stls_port}" ]]; then
+    if [[ -n "${old_pub_port}" && "${old_pub_port}" != 0 && "${old_pub_port}" != "${stls_port}" ]]; then
         log_info "SS2022 旧公网端口 ${old_pub_port} 不再需要公网放行"
-        suggest_close_port "${old_pub_port}" tcp
-        suggest_close_port "${old_pub_port}" udp
+        suggest_close_ss_port "${old_pub_port}" "${old_mode}"
     fi
-
-    restart_service "${SS_SERVICE_NAME}"
-    restart_service "${STLS_SERVICE_NAME}"
     log_ok "ShadowTLS v3 已启用"
     # 启用成功后直接展示完整推荐链接（仅文字链接）
     show_shadowtls_enable_result_full
@@ -1616,16 +1719,19 @@ EOF
 
 disable_shadowtls() {
     log_step "停用 ShadowTLS（保留二进制和配置文件）"
-    [[ "$(info_get '.shadowtls.enabled')" == "true" ]] || { log_info "ShadowTLS 当前未启用"; return; }
-    systemctl disable --now "${STLS_SERVICE_NAME}" >/dev/null 2>&1 || true
-    info_set ".shadowtls.enabled" "false"
-    # 仅当 SS2022 已安装时才恢复其公网监听并重启
-    if [[ "$(info_get '.ss2022.installed')" == "true" ]]; then
-        write_ss2022_config
-        restart_service "${SS_SERVICE_NAME}"
+    [[ "$(info_get '.shadowtls.enabled')" == true ]] || { log_info "ShadowTLS 当前未启用"; return; }
+    if is_ss2022_installed; then
+        local port mode
+        port="$(info_get '.ss2022.public_port')"
+        mode="$(info_get '.ss2022.mode')"
+        check_ss_port "${port}" "${mode}" || return 1
+        apply_config_change disable .shadowtls.enabled false || return 1
+        open_firewall_port "${port}" "${mode%_only}"
         log_ok "ShadowTLS 已停用，SS2022 已切回公网监听"
     else
-        log_warn "状态异常：SS2022 未安装但 ShadowTLS 此前为启用状态；已停用 ShadowTLS，跳过 SS2022 恢复与重启"
+        stop_managed_unit "${STLS_SERVICE_NAME}" "${STLS_SERVICE}" || return 1
+        info_set .shadowtls.enabled false || return 1
+        log_warn "SS2022 未安装，已停用 ShadowTLS，跳过 SS2022 恢复与重启"
     fi
 }
 
@@ -1638,21 +1744,18 @@ uninstall_shadowtls() {
     echo "  ${STLS_DIR}（仅当为空）"
     read -r -p "请输入 YES 确认删除： " ans
     [[ "${ans}" == "YES" ]] || { log_info "已取消"; return; }
-    systemctl disable --now "${STLS_SERVICE_NAME}" >/dev/null 2>&1 || true
-    [[ -f "${STLS_SERVICE}" ]] && backup_config "${STLS_SERVICE}" && rm -f "${STLS_SERVICE}"
-    [[ -f "${STLS_ENV}" ]]     && backup_config "${STLS_ENV}"     && rm -f "${STLS_ENV}"
-    [[ -x "${STLS_BINARY}" ]]  && rm -f "${STLS_BINARY}"
-    rmdir "${STLS_DIR}" 2>/dev/null || true
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    info_set ".shadowtls.enabled"   "false"
-    info_set ".shadowtls.installed" "false"
-    # 仅当 SS2022 已安装时才恢复其公网监听并重启
-    if [[ "$(info_get '.ss2022.installed')" == "true" ]]; then
-        write_ss2022_config
-        restart_service "${SS_SERVICE_NAME}"
+    backup_config "${STLS_SERVICE}" || return 1
+    backup_config "${STLS_ENV}" || return 1
+    if [[ "$(info_get '.shadowtls.enabled')" == true ]]; then
+        disable_shadowtls || return 1
     else
-        log_info "SS2022 未安装，跳过恢复 SS2022 公网监听与重启 ss2022.service"
+        stop_managed_unit "${STLS_SERVICE_NAME}" "${STLS_SERVICE}" || return 1
     fi
+    rm -f -- "${STLS_SERVICE}" "${STLS_ENV}" "${STLS_BINARY}" || return 1
+    rmdir "${STLS_DIR}" 2>/dev/null || true
+    systemctl daemon-reload || return 1
+    info_set .shadowtls.installed false || return 1
+    info_set .shadowtls.binary_version null || return 1
     log_ok "ShadowTLS 已卸载"
 }
 
@@ -1785,8 +1888,8 @@ EOF
 
     # v1.0.0：一键完整卸载按设计不再备份，直接进入清理流程
 
-    # 1) 严格停服 + 清理残留进程（disable --now → reset-failed → TERM → KILL）
-    stop_project_services_strict
+    # 1) 仅停止本项目的 systemd 单元
+    stop_project_services_strict || return 1
 
     local services_state_ss services_state_stls
     if systemctl is-active --quiet "${SS_SERVICE_NAME}"   2>/dev/null; then
@@ -1803,11 +1906,17 @@ EOF
     # 3) 删除本项目文件（每个路径明确写出，避免宽泛 rm -rf）
     local removed=()
     local skipped=()
+    local cleanup_failed=0
 
     _safe_rm_file() {
         local p="$1"
         if [[ -e "${p}" || -L "${p}" ]]; then
-            rm -f -- "${p}" 2>/dev/null && removed+=("${p}") || skipped+=("${p}（删除失败）")
+            if rm -f -- "${p}"; then
+                removed+=("${p}")
+            else
+                skipped+=("${p}（删除失败）")
+                cleanup_failed=1
+            fi
         else
             skipped+=("${p}（不存在）")
         fi
@@ -1830,6 +1939,7 @@ EOF
             else
                 skipped+=("${SHORTCUT_PATH}（删除失败）")
                 shortcut_state="删除失败"
+                cleanup_failed=1
             fi
         else
             skipped+=("${SHORTCUT_PATH}（不是本项目创建，保留）")
@@ -1849,6 +1959,7 @@ EOF
         else
             skipped+=("${PROJECT_ETC}/（删除失败）")
             etc_state="删除失败"
+            cleanup_failed=1
         fi
     else
         skipped+=("${PROJECT_ETC}/（不存在或路径不匹配，跳过）")
@@ -1872,10 +1983,10 @@ EOF
     fi
 
     # 6) systemd 重载 + reset-failed
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl daemon-reload || cleanup_failed=1
     systemctl reset-failed "${SS_SERVICE_NAME}" "${STLS_SERVICE_NAME}" >/dev/null 2>&1 || true
 
-    # 7) 端口释放状态（区分本项目仍占用 / 非本项目占用）
+    # 7) 仅报告占用，不按进程名推断归属
     _port_state_after_uninstall() {
         local port="$1" proto="${2:-tcp}"
         [[ -z "${port}" || "${port}" == "0" ]] && { echo "未配置"; return; }
@@ -1883,11 +1994,7 @@ EOF
             echo "已释放"
             return
         fi
-        if _port_occupier_is_project "${port}" "${proto}"; then
-            echo "仍被本项目残留进程占用（详见下方明细）"
-        else
-            echo "仍被非本项目进程占用（详见下方明细）"
-        fi
+        echo "仍有进程占用（详见下方明细，未终止进程）"
     }
     local port_state_ss_pub port_state_ss_local port_state_stls
     port_state_ss_pub="$(_port_state_after_uninstall "${pre_ss_public_port}" tcp)"
@@ -1896,10 +2003,16 @@ EOF
 
     # 8) 总结
     hr
-    log_ok "一键完整卸载完成"
+    local result="一键完整卸载完成"
+    if (( cleanup_failed )); then
+        result="卸载未完成，请检查上方报错及下方路径"
+        log_error "${result}"
+    else
+        log_ok "${result}"
+    fi
     cat <<EOF
 
-=== 一键完整卸载完成 ===
+=== ${result} ===
 
 已处理：
 - SS2022 服务      ：${services_state_ss}
@@ -1919,7 +2032,7 @@ EOF
 - 本脚本不会删除 nftables 规则与 /etc/nftables.conf；nftables-nat-rust-enhanced 项目未触碰。
 - ufw / firewalld 端口放行规则未自动清理，可按需手动 ufw delete / firewall-cmd --remove-port。
 - sysctl BBR 配置文件 ${SYSCTL_CONF}（若曾启用）仍保留，可手动删除后 sysctl --system。
-- 如端口仍被非本项目进程占用，请根据下方明细自行处理。
+- 如端口仍被占用，请根据下方明细自行处理。
 
 EOF
 
@@ -1935,6 +2048,10 @@ EOF
     fi
     # 仍被占用的端口给出占用进程明细
     local p
+    if [[ "${pre_ss_mode}" != tcp_only && -n "${pre_ss_local_port}" && "${pre_ss_local_port}" != 0 ]]; then
+        echo "SS2022 端口 ${pre_ss_local_port}/udp：$(_port_state_after_uninstall "${pre_ss_local_port}" udp)"
+        if _port_in_use "${pre_ss_local_port}" udp; then _port_occupiers "${pre_ss_local_port}" udp; fi
+    fi
     for p in "${pre_ss_public_port}" "${pre_ss_local_port}" "${pre_stls_port}"; do
         [[ -z "${p}" || "${p}" == "0" ]] && continue
         if _port_in_use "${p}" tcp; then
@@ -1944,44 +2061,41 @@ EOF
         fi
     done
     hr
+    return "${cleanup_failed}"
 }
 
 # -----------------------------------------------------------------------------
 # SS2022 / ShadowTLS 参数修改
 # -----------------------------------------------------------------------------
 modify_ss2022_port() {
-    [[ "$(info_get '.ss2022.installed')" == "true" ]] || { log_error "请先安装 SS2022"; return; }
-    local old_pub old_local stls_enabled new
+    is_ss2022_installed || { log_error "请先安装 SS2022"; return 1; }
+    local old_pub old_local mode new
     old_pub="$(info_get '.ss2022.public_port')"
     old_local="$(info_get '.ss2022.local_port')"
-    stls_enabled="$(info_get '.shadowtls.enabled')"
+    mode="$(info_get '.ss2022.mode')"
     while :; do
-        read -r -p "请输入 SS2022 新端口（当前公网/本机: ${old_pub}/${old_local}）: " new
+        read -r -p "请输入 SS2022 新端口（当前公网/本机: ${old_pub}/${old_local}）: " new || return 1
         is_valid_port "${new}" || { log_error "端口非法"; continue; }
-        check_port_free "${new}" tcp || {
-            read -r -p "端口被占用，仍使用? [y/N]: " a
-            [[ "${a}" =~ ^[Yy]$ ]] || continue
-        }
-        break
+        if is_shadowtls_enabled_real && [[ "${new}" == "$(info_get '.shadowtls.port')" ]]; then
+            log_error "端口不能与 ShadowTLS 相同"; continue
+        fi
+        check_ss_port "${new}" "${mode}" && break
     done
-    info_set ".ss2022.local_port" "${new}"
-    if [[ "${stls_enabled}" != "true" ]]; then
-        info_set ".ss2022.public_port" "${new}"
-        open_firewall_port "${new}" tcp
-        [[ -n "${old_pub}" && "${old_pub}" != "0" && "${old_pub}" != "${new}" ]] && suggest_close_port "${old_pub}" tcp
+    if is_shadowtls_enabled_real; then
+        apply_config_change backend .ss2022.local_port "${new}" || return 1
     else
-        # ShadowTLS 启用时仅本机端口
-        write_shadowtls_env
+        apply_config_change ss .ss2022.local_port "${new}" .ss2022.public_port "${new}" || return 1
+        open_firewall_port "${new}" "${mode%_only}"
+        if [[ -n "${old_pub}" && "${old_pub}" != 0 && "${old_pub}" != "${new}" ]]; then
+            suggest_close_ss_port "${old_pub}" "${mode}"
+        fi
     fi
-    write_ss2022_config
-    restart_service "${SS_SERVICE_NAME}"
-    [[ "${stls_enabled}" == "true" ]] && restart_service "${STLS_SERVICE_NAME}"
     log_ok "SS2022 端口已修改为 ${new}"
 }
 
 modify_ss2022_password() {
-    [[ "$(info_get '.ss2022.installed')" == "true" ]] || { log_error "请先安装 SS2022"; return; }
-    local method new ss_password
+    is_ss2022_installed || { log_error "请先安装 SS2022"; return 1; }
+    local method new
     method="$(info_get '.ss2022.method')"
     read -r -p "是否自动生成新密码? [Y/n]: " a
     if [[ "${a}" =~ ^[Nn]$ ]]; then
@@ -2007,14 +2121,12 @@ modify_ss2022_password() {
         log_error "新密码与 ShadowTLS 密码相同，拒绝"
         return 1
     fi
-    info_set ".ss2022.password" "$(jq -nr --arg v "${new}" '$v|tojson')"
-    write_ss2022_config
-    restart_service "${SS_SERVICE_NAME}"
+    apply_config_change ss .ss2022.password "\"${new}\"" || return 1
     log_ok "SS2022 密码已更新"
 }
 
 modify_ss2022_method() {
-    [[ "$(info_get '.ss2022.installed')" == "true" ]] || { log_error "请先安装 SS2022"; return; }
+    is_ss2022_installed || { log_error "请先安装 SS2022"; return 1; }
     echo "选择新的加密方式："
     echo "  1) 2022-blake3-aes-128-gcm"
     echo "  2) 2022-blake3-aes-256-gcm"
@@ -2033,39 +2145,30 @@ modify_ss2022_method() {
         [[ -z "${new}" ]] && { log_error "密码生成失败"; return 1; }
         [[ -z "${stls_pw}" || "${new}" != "${stls_pw}" ]] && break
     done
-    info_set ".ss2022.method"   "\"${method}\""
-    info_set ".ss2022.password" "$(jq -nr --arg v "${new}" '$v|tojson')"
-    write_ss2022_config
-    restart_service "${SS_SERVICE_NAME}"
+    apply_config_change ss .ss2022.method "\"${method}\"" .ss2022.password "\"${new}\"" || return 1
     log_ok "加密方式已更新为 ${method}，密码已重新生成"
 }
 
 modify_stls_port() {
-    [[ "$(info_get '.shadowtls.enabled')" == "true" ]] || { log_error "ShadowTLS 未启用"; return; }
+    is_ss2022_installed && is_shadowtls_enabled_real || { log_error "请先安装 SS2022 并启用 ShadowTLS"; return 1; }
     local old new
     old="$(info_get '.shadowtls.port')"
     while :; do
-        read -r -p "请输入 ShadowTLS 新端口（当前 ${old}）: " new
+        read -r -p "请输入 ShadowTLS 新端口（当前 ${old}）: " new || return 1
         is_valid_port "${new}" || { log_error "端口非法"; continue; }
-        check_port_free "${new}" tcp || {
-            read -r -p "端口被占用，仍使用? [y/N]: " a
-            [[ "${a}" =~ ^[Yy]$ ]] || continue
-        }
-        break
+        check_stls_port "${new}" && break
     done
-    info_set ".shadowtls.port" "${new}"
-    write_shadowtls_env
+    apply_config_change stls .shadowtls.port "${new}" || return 1
     open_firewall_port "${new}" tcp
     # 仅当旧端口非空、非 0、与新端口不同时才建议清理（H2-G 守卫）
     if [[ -n "${old}" && "${old}" != "0" && "${old}" != "${new}" ]]; then
         suggest_close_port "${old}" tcp
     fi
-    restart_service "${STLS_SERVICE_NAME}"
     log_ok "ShadowTLS 端口已修改为 ${new}"
 }
 
 modify_stls_password() {
-    [[ "$(info_get '.shadowtls.enabled')" == "true" ]] || { log_error "ShadowTLS 未启用"; return; }
+    is_ss2022_installed && is_shadowtls_enabled_real || { log_error "请先安装 SS2022 并启用 ShadowTLS"; return 1; }
     local new ss_pw
     ss_pw="$(info_get '.ss2022.password')"
     read -r -p "是否自动生成新密码? [Y/n]: " a
@@ -2079,14 +2182,12 @@ modify_stls_password() {
     fi
     [[ -z "${new}" ]] && { log_error "密码为空"; return 1; }
     [[ "${new}" == "${ss_pw}" ]] && { log_error "不可与 SS2022 密码相同"; return 1; }
-    info_set ".shadowtls.password" "$(jq -nr --arg v "${new}" '$v|tojson')"
-    write_shadowtls_env
-    restart_service "${STLS_SERVICE_NAME}"
+    apply_config_change stls .shadowtls.password "$(jq -nr --arg v "${new}" '$v|tojson')" || return 1
     log_ok "ShadowTLS 密码已更新"
 }
 
 modify_stls_domain() {
-    [[ "$(info_get '.shadowtls.enabled')" == "true" ]] || { log_error "ShadowTLS 未启用"; return; }
+    is_ss2022_installed && is_shadowtls_enabled_real || { log_error "请先安装 SS2022 并启用 ShadowTLS"; return 1; }
     local d
     while :; do
         read -r -p "请输入新伪装域名: " d
@@ -2094,9 +2195,7 @@ modify_stls_domain() {
         break
     done
     test_tls13_domain "${d}" 443 || log_warn "继续使用 ${d}"
-    info_set ".shadowtls.tls_domain" "\"${d}\""
-    write_shadowtls_env
-    restart_service "${STLS_SERVICE_NAME}"
+    apply_config_change stls .shadowtls.tls_domain "\"${d}\"" || return 1
     log_ok "ShadowTLS 伪装域名已更新"
 }
 
@@ -2115,7 +2214,7 @@ set_listen_mode_interactive() {
         2) mode="ipv6" ;;
         *) mode="dual" ;;
     esac
-    info_set ".network.listen_mode" "\"${mode}\""
+
     # IPv6 / dual 时若未检测到公网 IPv6，先给出非阻塞提示（H2-H）
     if [[ "${mode}" == "ipv6" || "${mode}" == "dual" ]]; then
         local cur_v6
@@ -2132,19 +2231,24 @@ set_listen_mode_interactive() {
             log_warn "系统 bindv6only=1，IPv6 socket 不会同时接受 IPv4，请确认是否手动开启 IPv4 监听"
         fi
     fi
-    log_ok "监听模式：${mode}"
+    if [[ -n "${pending_info}" ]] || ! is_ss2022_installed; then
+        info_set .network.listen_mode "\"${mode}\"" || return 1
+    else
+        apply_config_change listen .network.listen_mode "\"${mode}\"" || return 1
+    fi
+    log_info "监听模式：${mode}"
 }
 
 set_server_domain() {
     local d
     read -r -p "请输入服务器域名（留空清除）: " d
     if [[ -z "${d}" ]]; then
-        info_set ".network.domain" "\"\""
+        info_set ".network.domain" "\"\"" || return 1
         log_ok "已清除域名设置"
         return
     fi
     is_valid_domain "${d}" || { log_error "域名格式错误"; return 1; }
-    info_set ".network.domain" "\"${d}\""
+    info_set ".network.domain" "\"${d}\"" || return 1
     log_ok "域名已设置：${d}"
 }
 
@@ -2398,13 +2502,18 @@ resolve_preferred_server() {
     fi
 }
 
+check_node_ready() {
+    is_ss2022_installed || { log_warn "SS2022 未安装或安装不完整"; return 1; }
+    if [[ "$(info_get '.shadowtls.enabled')" == true ]] && ! is_shadowtls_enabled_real; then
+        log_warn "ShadowTLS 安装不完整，请修复或停用后再查看节点"
+        return 1
+    fi
+}
+
 # 显示节点信息（遮蔽）；可选 $1=full 显示完整
 show_node_info_impl() {
     local full="$1"
-    if [[ "$(info_get '.ss2022.installed')" != "true" ]]; then
-        log_warn "SS2022 未安装"
-        return
-    fi
+    check_node_ready || return 1
     print_endpoints_header
     local method password stls_pw stls_domain stls_enabled stls_port port
     method="$(info_get '.ss2022.method')"
@@ -2529,9 +2638,7 @@ show_full_node_info()  { show_node_info_impl "full"; }
 
 # 单独菜单：仅生成各种链接 / 配置
 gen_ss_uri_only() {
-    if [[ "$(info_get '.ss2022.installed')" != "true" ]]; then
-        log_warn "SS2022 未安装"; return
-    fi
+    check_node_ready || return 1
     print_endpoints_header
     local stls_enabled port
     stls_enabled="$(info_get '.shadowtls.enabled')"
@@ -2549,7 +2656,8 @@ gen_ss_uri_only() {
 }
 
 gen_ss_stls_uri_only() {
-    if [[ "$(info_get '.shadowtls.enabled')" != "true" ]]; then
+    check_node_ready || return 1
+    if ! is_shadowtls_enabled_real; then
         log_warn "ShadowTLS 未启用，请先在主菜单「启用 / 配置 ShadowTLS」中启用 ShadowTLS v3"
         return
     fi
@@ -2562,9 +2670,7 @@ gen_ss_stls_uri_only() {
 }
 
 gen_singbox_only() {
-    if [[ "$(info_get '.ss2022.installed')" != "true" ]]; then
-        log_warn "SS2022 未安装"; return
-    fi
+    check_node_ready || return 1
     local port;
     if [[ "$(info_get '.shadowtls.enabled')" == "true" ]]; then
         port="$(info_get '.shadowtls.port')"
@@ -2580,9 +2686,7 @@ gen_singbox_only() {
 }
 
 gen_mihomo_only() {
-    if [[ "$(info_get '.ss2022.installed')" != "true" ]]; then
-        log_warn "SS2022 未安装"; return
-    fi
+    check_node_ready || return 1
     local port;
     if [[ "$(info_get '.shadowtls.enabled')" == "true" ]]; then
         port="$(info_get '.shadowtls.port')"
@@ -2614,10 +2718,7 @@ confirm_show_secret() {
 #   - 否则：使用普通 SS2022 ss:// 链接
 # 不接收参数；从 info.json + collect_servers 自动取数。
 show_recommended_uri() {
-    if [[ "$(info_get '.ss2022.installed')" != "true" ]]; then
-        log_warn "SS2022 未安装"
-        return
-    fi
+    check_node_ready || return 1
     local stls_enabled port
     stls_enabled="$(info_get '.shadowtls.enabled')"
     port="$(resolve_recommended_port)"
@@ -2646,7 +2747,7 @@ show_recommended_uri() {
 
 # 主入口：先显示遮蔽信息，询问后再显示完整链接 + 客户端配置模板
 show_node_info_with_confirm() {
-    show_node_info
+    show_node_info || return 1
     if confirm_show_secret; then
         show_recommended_uri
         show_full_node_info
@@ -2706,53 +2807,45 @@ show_shadowtls_enable_result_full() {
 # UDP 模式 / BBR
 # -----------------------------------------------------------------------------
 set_udp_mode() {
-    [[ "$(info_get '.ss2022.installed')" == "true" ]] || { log_error "请先安装 SS2022"; return; }
-    local stls_enabled
-    stls_enabled="$(info_get '.shadowtls.enabled')"
+    is_ss2022_installed || { log_error "请先安装 SS2022"; return 1; }
+    local mode port old_mode m
     menu_sep
     cat <<'EOF'
 UDP 模式:
-  1) 禁用 UDP（推荐启用 ShadowTLS 时）
-  2) 仅 UDP 直连：SS2022 单独保留 UDP 公网端口（与 ShadowTLS 共存）
-  3) tcp_and_udp：SS2022 同端口承担 TCP+UDP（仅在未启用 ShadowTLS 时合理）
+  1) tcp_only：禁用 UDP（启用 ShadowTLS 时推荐）
+  2) udp_only：仅 UDP 直连（需停用 ShadowTLS）
+  3) tcp_and_udp：同端口 TCP+UDP（启用 ShadowTLS 时 UDP 仅限本机）
   0) 返回
 EOF
     menu_sep
     read_menu_choice m
     case "${m}" in
         0) return ${MENU_RC_SKIP_PAUSE} ;;
-        1)
-            info_set ".ss2022.mode" "\"tcp_only\""
-            log_ok "已设置为 tcp_only"
-            ;;
-        2)
-            # 仍在 SS2022 单独 UDP 模式：mode=udp_only 不合适，使用 tcp_and_udp + ShadowTLS 仅前 TCP
-            info_set ".ss2022.mode" "\"tcp_and_udp\""
-            log_warn "SS2022 同时监听 UDP；ShadowTLS 启用时 UDP 仍直连公网，注意安全/兼容性"
-            if [[ "${stls_enabled}" == "true" ]]; then
-                local p; p="$(info_get '.ss2022.local_port')"
-                # 切换到公网监听 UDP 不在本脚本范围（监听地址由 ShadowTLS 决定）
-                # 提示用户：若要 UDP 公网，需手动单独开 SS2022 公网端口；本脚本不自动处理
-                log_warn "如需 UDP 公网，请单独安装第二个 ssserver 实例或停用 ShadowTLS"
-            else
-                local p; p="$(info_get '.ss2022.public_port')"
-                open_firewall_port "${p}" udp
-            fi
-            ;;
-        3)
-            info_set ".ss2022.mode" "\"tcp_and_udp\""
-            if [[ "${stls_enabled}" != "true" ]]; then
-                local p; p="$(info_get '.ss2022.public_port')"
-                open_firewall_port "${p}" tcp_and_udp
-            fi
-            ;;
+        1) mode=tcp_only ;;
+        2) mode=udp_only ;;
+        3) mode=tcp_and_udp ;;
         *) log_error "无效选择"; return 1 ;;
     esac
-    write_ss2022_config
-    restart_service "${SS_SERVICE_NAME}"
+    old_mode="$(info_get '.ss2022.mode')"
+    if is_shadowtls_enabled_real; then
+        [[ "${mode}" != udp_only ]] || { log_error "ShadowTLS 后端必须支持 TCP"; return 1; }
+        [[ "${mode}" != tcp_and_udp ]] || log_warn "ShadowTLS 不转发 UDP，UDP 仅监听本机"
+        port="$(info_get '.ss2022.local_port')"
+    else
+        port="$(info_get '.ss2022.public_port')"
+    fi
+    check_ss_port "${port}" "${mode}" || return 1
+    apply_config_change ss .ss2022.mode "\"${mode}\"" || return 1
+    if ! is_shadowtls_enabled_real; then
+        open_firewall_port "${port}" "${mode%_only}"
+        if [[ "${mode}" == tcp_only && "${old_mode}" != tcp_only ]]; then suggest_close_port "${port}" udp; fi
+        if [[ "${mode}" == udp_only && "${old_mode}" != udp_only ]]; then suggest_close_port "${port}" tcp; fi
+    fi
+    log_ok "已设置为 ${mode}"
 }
 
 show_udp_mode() {
+    is_ss2022_installed || { log_error "请先安装 SS2022"; return 1; }
     echo "当前 SS2022 mode：$(info_get '.ss2022.mode')"
     if [[ "$(info_get '.shadowtls.enabled')" == "true" ]]; then
         log_warn "ShadowTLS 已启用，仅 TCP 被伪装；UDP（若开启）走 SS2022 本机端口，无法穿越 ShadowTLS"
@@ -2803,8 +2896,8 @@ enable_bbr() {
         [[ "${a}" =~ ^[Yy]$ ]] || { log_info "已取消"; return; }
     fi
 
-    backup_config "${SYSCTL_CONF}"
-    cat > "${SYSCTL_CONF}" <<EOF
+    backup_config "${SYSCTL_CONF}" || return 1
+    cat > "${SYSCTL_CONF}" <<EOF || { log_error "写入 sysctl 文件失败"; return 1; }
 # Managed by ${SCRIPT_NAME}
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
@@ -3520,119 +3613,17 @@ hint_time_before_install() {
 # -----------------------------------------------------------------------------
 # 更新
 # -----------------------------------------------------------------------------
-# 通用：更新失败后从备份恢复二进制，并尝试恢复服务运行；若仍不可用则打印诊断
-_restore_binary_and_check() {
-    local backup="$1" target="$2" svc="$3"
-    if [[ -n "${backup}" && -f "${backup}" ]]; then
-        if cp -af -- "${backup}" "${target}" 2>/dev/null; then
-            log_info "已从备份恢复：${target}"
-        else
-            log_error "从备份恢复失败：${backup} -> ${target}"
-        fi
-    else
-        log_warn "未找到二进制备份，跳过恢复（可能为首次安装路径）"
-    fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    if systemctl restart "${svc}" 2>/dev/null; then
-        sleep 1
-        if systemctl is-active --quiet "${svc}"; then
-            log_ok "${svc} 已使用旧版本恢复运行"
-            return 0
-        fi
-    fi
-    log_error "${svc} 恢复后仍未能启动，下面打印诊断："
-    systemctl status "${svc}"           --no-pager 2>&1 | sed -n '1,25p'
-    journalctl -u  "${svc}" -n 80       --no-pager 2>&1 | sed -n '1,100p'
-    return 1
-}
-
 update_shadowsocks_rust() {
-    log_step "更新 shadowsocks-rust"
-    local cur latest
-    cur="$(info_get '.ss2022.binary_version')"
-    latest="$(github_latest_tag "${SS_RUST_REPO}")"
-    echo "当前：${cur:-未知}"
-    echo "最新：${latest:-未知}"
-    if [[ -z "${latest}" ]]; then
-        log_warn "无法检测最新版本，可能是 GitHub API 限流或网络问题。"
-        return 1
-    fi
-    if [[ -n "${cur}" && "${cur}" == "${latest}" ]] && ssserver_usable; then
-        log_ok "已是最新，无需更新"
-        return
-    fi
-    read -r -p "是否更新? [Y/n]: " a
-    [[ "${a}" =~ ^[Nn]$ ]] && { log_info "已取消"; return; }
-
-    # 备份旧二进制以便回滚（H2-J）
-    local ts backup_bin=""
-    if [[ -x "${SS_BINARY}" ]]; then
-        ts="$(date +%Y%m%d-%H%M%S)"
-        backup_bin="${PROJECT_BACKUP_DIR}/$(basename "${SS_BINARY}").${ts}.bak"
-        if cp -a -- "${SS_BINARY}" "${backup_bin}" 2>/dev/null; then
-            log_info "已备份旧二进制：${backup_bin}"
-        else
-            backup_bin=""
-            log_warn "备份旧二进制失败（继续，但回滚不可用）"
-        fi
-    fi
-
-    systemctl stop "${SS_SERVICE_NAME}" >/dev/null 2>&1 || true
-    if ! download_shadowsocks_rust "${latest}"; then
-        log_error "更新失败，将尝试从备份恢复旧版本"
-        _restore_binary_and_check "${backup_bin}" "${SS_BINARY}" "${SS_SERVICE_NAME}"
-        return 1
-    fi
-    restart_service "${SS_SERVICE_NAME}"
-    if ! systemctl is-active --quiet "${SS_SERVICE_NAME}"; then
-        log_error "新版本服务未能启动，将尝试从备份恢复旧版本"
-        _restore_binary_and_check "${backup_bin}" "${SS_BINARY}" "${SS_SERVICE_NAME}"
-        return 1
-    fi
+    local latest="$1"
+    managed_unit "${SS_SERVICE_NAME}" || { log_error "无法确认 SS2022 服务归属"; return 1; }
+    download_shadowsocks_rust "${latest}" "${SS_SERVICE_NAME}"
 }
 
 update_shadowtls() {
-    log_step "更新 shadow-tls"
-    local cur latest
-    cur="$(info_get '.shadowtls.binary_version')"
-    latest="$(github_latest_tag "${STLS_REPO}")"
-    echo "当前：${cur:-未知}"
-    echo "最新：${latest:-未知}"
-    if [[ -z "${latest}" ]]; then
-        log_warn "无法检测最新版本，可能是 GitHub API 限流或网络问题。"
-        return 1
-    fi
-    if [[ -n "${cur}" && "${cur}" == "${latest}" ]]; then
-        log_ok "已是最新，无需更新"
-        return
-    fi
-    read -r -p "是否更新? [Y/n]: " a
-    [[ "${a}" =~ ^[Nn]$ ]] && { log_info "已取消"; return; }
-
-    local ts backup_bin=""
-    if [[ -x "${STLS_BINARY}" ]]; then
-        ts="$(date +%Y%m%d-%H%M%S)"
-        backup_bin="${PROJECT_BACKUP_DIR}/$(basename "${STLS_BINARY}").${ts}.bak"
-        if cp -a -- "${STLS_BINARY}" "${backup_bin}" 2>/dev/null; then
-            log_info "已备份旧二进制：${backup_bin}"
-        else
-            backup_bin=""
-            log_warn "备份旧二进制失败（继续，但回滚不可用）"
-        fi
-    fi
-
-    systemctl stop "${STLS_SERVICE_NAME}" >/dev/null 2>&1 || true
-    if ! download_shadowtls "${latest}"; then
-        log_error "更新失败，将尝试从备份恢复旧版本"
-        _restore_binary_and_check "${backup_bin}" "${STLS_BINARY}" "${STLS_SERVICE_NAME}"
-        return 1
-    fi
-    restart_service "${STLS_SERVICE_NAME}"
-    if ! systemctl is-active --quiet "${STLS_SERVICE_NAME}"; then
-        log_error "新版本服务未能启动，将尝试从备份恢复旧版本"
-        _restore_binary_and_check "${backup_bin}" "${STLS_BINARY}" "${STLS_SERVICE_NAME}"
-        return 1
-    fi
+    local latest="$1" unit=""
+    managed_unit "${STLS_SERVICE_NAME}" || { log_error "无法确认 ShadowTLS 服务归属"; return 1; }
+    if is_shadowtls_enabled_real; then unit="${STLS_SERVICE_NAME}"; fi
+    download_shadowtls "${latest}" "${unit}"
 }
 
 # -----------------------------------------------------------------------------
@@ -3776,8 +3767,8 @@ update_manager_script() {
     if cp -a -- "${target}" "${backup_path}" 2>/dev/null; then
         log_info "已备份当前脚本：${backup_path}"
     else
-        log_warn "备份当前脚本失败：${backup_path}（仍继续更新，但回滚不可用）"
-        backup_path=""
+        log_error "备份当前脚本失败，已中止更新：${backup_path}"
+        return 1
     fi
 
     # 3) 下载远程脚本到临时文件
@@ -3899,42 +3890,43 @@ check_and_update_all() {
         mgr_state="可更新"
     fi
 
-    # ---------- shadowsocks-rust ----------
-    local ss_cur ss_latest ss_state
-    ss_cur="$(info_get '.ss2022.binary_version')"
-    [[ -z "${ss_cur}" ]] && ss_cur="未知"
-    ss_latest="$(github_latest_tag "${SS_RUST_REPO}" 2>/dev/null || true)"
-    if [[ -z "${ss_latest}" ]]; then
-        ss_state="无法检测"
-    elif [[ -e "${SS_BINARY}" ]] && ! ssserver_usable; then
-        ss_state="需修复（ssserver 无法运行）"
-    elif [[ "${ss_cur}" == "${ss_latest}" ]]; then
-        ss_state="已最新"
-    elif [[ "${ss_cur}" == "未知" ]]; then
-        ss_state="未安装或版本未知"
-    else
-        ss_state="可更新"
+    # 未安装不请求上游。状态残留、版本未知或查询失败不能算作已最新。
+    local ss_cur="—" ss_latest="—" ss_state="未安装"
+    if is_ss2022_installed; then
+        ss_cur="$(info_get '.ss2022.binary_version')"
+        ss_latest="$(github_latest_tag "${SS_RUST_REPO}" 2>/dev/null || true)"
+        if [[ -z "${ss_latest}" ]]; then
+            ss_state="无法检测"
+        elif ! ssserver_usable; then
+            ss_state="需修复（ssserver 无法运行）"
+        elif [[ -z "${ss_cur}" ]]; then
+            ss_state="版本未知"
+        elif [[ "${ss_cur}" == "${ss_latest}" ]]; then
+            ss_state="已最新"
+        else
+            ss_state="可更新"
+        fi
+    elif [[ "$(info_get '.ss2022.installed')" == true || -e "${SS_CONFIG}" || -e "${SS_SERVICE}" ]]; then
+        ss_state="安装不完整，请重新安装"
     fi
 
-    # ---------- shadow-tls ----------
-    local stls_cur stls_latest stls_state
-    stls_cur="$(info_get '.shadowtls.binary_version')"
-    if [[ "$(info_get '.shadowtls.installed')" != "true" ]]; then
-        stls_state="未安装"
-        stls_cur="—"
-        stls_latest="—"
-    else
-        [[ -z "${stls_cur}" ]] && stls_cur="未知"
+    local stls_cur="—" stls_latest="—" stls_state="未安装"
+    if is_shadowtls_installed; then
+        stls_cur="$(info_get '.shadowtls.binary_version')"
         stls_latest="$(github_latest_tag "${STLS_REPO}" 2>/dev/null || true)"
         if [[ -z "${stls_latest}" ]]; then
             stls_state="无法检测"
+        elif ! shadowtls_usable; then
+            stls_state="需修复（shadow-tls 无法运行）"
+        elif [[ -z "${stls_cur}" ]]; then
+            stls_state="版本未知"
         elif [[ "${stls_cur}" == "${stls_latest}" ]]; then
             stls_state="已最新"
-        elif [[ "${stls_cur}" == "未知" ]]; then
-            stls_state="版本未知"
         else
             stls_state="可更新"
         fi
+    elif [[ "$(info_get '.shadowtls.installed')" == true || "$(info_get '.shadowtls.enabled')" == true || -e "${STLS_SERVICE}" || -e "${STLS_ENV}" ]]; then
+        stls_state="安装不完整，请重新启用"
     fi
 
     # ---------- 快捷命令 ----------
@@ -3959,12 +3951,12 @@ check_and_update_all() {
   - 状态: ${mgr_state}
 
 shadowsocks-rust：
-  - 当前版本: ${ss_cur}
+  - 当前版本: ${ss_cur:-未知}
   - 最新版本: ${ss_latest:-未知}
   - 状态: ${ss_state}
 
 shadow-tls：
-  - 当前版本: ${stls_cur}
+  - 当前版本: ${stls_cur:-未知}
   - 最新版本: ${stls_latest:-未知}
   - 状态: ${stls_state}
 
@@ -3974,17 +3966,19 @@ shadow-tls：
 EOF
     hr
 
-    # 汇总可用更新（路径异常时仅警告，不计入可执行更新）
-    local has_update=0
-    [[ "${mgr_state}"  == "可更新" ]] && has_update=1
-    [[ "${ss_state}" == "可更新" || "${ss_state}" == "需修复（ssserver 无法运行）" ]] && has_update=1
-    [[ "${stls_state}" == "可更新" ]] && has_update=1
-    [[ "${sc_state}"   == "缺失（建议修复）" ]] && has_update=1
-    if [[ "${mgr_state}" == "路径异常（无法识别真实主脚本）" ]]; then
-        log_warn "管理脚本路径异常：建议使用 curl/scp 手动同步到 /root/ss2022-shadowtls-manager.sh"
+    local has_update=0 incomplete=0 failed=0 state
+    for state in "${mgr_state}" "${ss_state}" "${stls_state}" "${sc_state}"; do
+        case "${state}" in
+            可更新|需修复*|缺失*) has_update=1 ;;
+            已最新|未安装|正常) ;;
+            *) incomplete=1 ;;
+        esac
+    done
+    if (( incomplete )); then
+        log_warn "部分项目未能确认或需要手动处理，请查看上方状态"
     fi
-
-    if (( has_update == 0 )); then
+    if (( ! has_update )); then
+        (( ! incomplete )) || return 1
         log_ok "全部已是最新（或不需要修复）"
         return 0
     fi
@@ -3993,24 +3987,24 @@ EOF
     read -r a
     [[ "${a}" =~ ^[Yy]$ ]] || { log_info "已取消"; return; }
 
-    # ---------- 应用更新 ----------
-    if [[ "${mgr_state}" == "可更新" ]]; then
-        update_manager_script || log_warn "管理脚本更新失败（继续后续更新）"
+    if [[ "${mgr_state}" == 可更新 ]]; then
+        update_manager_script || { log_warn "管理脚本更新失败"; failed=1; }
     fi
-    if [[ "${ss_state}" == "可更新" || "${ss_state}" == "需修复（ssserver 无法运行）" ]]; then
-        update_shadowsocks_rust || log_warn "shadowsocks-rust 更新失败"
+    if [[ "${ss_state}" == 可更新 || "${ss_state}" == 需修复* ]]; then
+        update_shadowsocks_rust "${ss_latest}" || { log_warn "shadowsocks-rust 更新失败"; failed=1; }
     fi
-    if [[ "${stls_state}" == "可更新" ]]; then
-        update_shadowtls || log_warn "shadow-tls 更新失败"
+    if [[ "${stls_state}" == 可更新 || "${stls_state}" == 需修复* ]]; then
+        update_shadowtls "${stls_latest}" || { log_warn "shadow-tls 更新失败"; failed=1; }
     fi
-    if [[ "${sc_state}" == "缺失（建议修复）" ]]; then
-        install_shortcut_command || log_warn "快捷命令修复失败"
+    if [[ "${sc_state}" == 缺失* ]]; then
+        install_shortcut_command || { log_warn "快捷命令修复失败"; failed=1; }
     fi
+    if (( failed || incomplete )); then log_warn "部分项目未能完成更新或检查"; fi
 
     # ---------- 管理脚本更新成功 → 必须重启新版（不允许继续停留在旧进程） ----------
     if [[ -n "${_MGR_UPDATE_TARGET}" ]]; then
         hr
-        log_ok "已更新，请重新运行 ss2022"
+        log_ok "管理脚本已更新，请重新运行 ss2022"
         log_info "新版本：${_MGR_UPDATE_VERSION:-未知}"
         echo "主脚本路径:"
         echo "  ${_MGR_UPDATE_TARGET}"
@@ -4025,6 +4019,7 @@ EOF
         exit 0
     fi
 
+    (( ! failed && ! incomplete )) || return 1
     log_ok "更新流程结束。"
 }
 
@@ -4064,6 +4059,7 @@ status_line() {
     local ss_label stls_label ss_port_disp ss_mode_disp stls_port_disp stls_dom_disp
     if (( ss_installed )); then
         ss_label="已安装"
+        if (( stls_enabled )); then ss_port="$(info_get '.ss2022.local_port')"; fi
         ss_port_disp="${ss_port:-N/A}"
         ss_mode_disp="${ss_mode:-N/A}"
     else
@@ -4178,19 +4174,22 @@ EOF
         menu_sep
         read_menu_choice c
         case "${c}" in
-            1) restart_service "${SS_SERVICE_NAME}"
-               [[ "$(info_get '.shadowtls.enabled')" == "true" ]] && restart_service "${STLS_SERVICE_NAME}"
+            1|4)
+               local op=restart_service
+               [[ "${c}" != 4 ]] || op=start_service
+               if ! is_ss2022_installed; then
+                   log_warn "SS2022 未安装或安装不完整"
+               elif "${op}" "${SS_SERVICE_NAME}" && is_shadowtls_enabled_real; then
+                   "${op}" "${STLS_SERVICE_NAME}"
+               fi
                ;;
             2) status_service "${SS_SERVICE_NAME}"
                echo
-               [[ "$(info_get '.shadowtls.installed')" == "true" ]] && status_service "${STLS_SERVICE_NAME}"
+               is_shadowtls_installed && status_service "${STLS_SERVICE_NAME}"
                ;;
             3) log_menu; continue ;;
-            4) start_service "${SS_SERVICE_NAME}"
-               [[ "$(info_get '.shadowtls.enabled')" == "true" ]] && start_service "${STLS_SERVICE_NAME}"
-               ;;
-            5) [[ "$(info_get '.shadowtls.installed')" == "true" ]] && stop_service "${STLS_SERVICE_NAME}"
-               stop_service "${SS_SERVICE_NAME}"
+            5) is_shadowtls_installed && stop_service "${STLS_SERVICE_NAME}"
+               is_ss2022_installed && stop_service "${SS_SERVICE_NAME}"
                ;;
             0) return ;;
             *) log_error "无效选项：${c}" ;;
@@ -4218,10 +4217,7 @@ EOF
         case "${c}" in
             1) refresh_public_ips ;;
             2) set_server_domain ;;
-            3) set_listen_mode_interactive
-               [[ "$(info_get '.ss2022.installed')" == "true" ]] && { write_ss2022_config; restart_service "${SS_SERVICE_NAME}"; }
-               [[ "$(info_get '.shadowtls.enabled')" == "true" ]] && { write_shadowtls_env; restart_service "${STLS_SERVICE_NAME}"; }
-               ;;
+            3) set_listen_mode_interactive ;;
             4) show_time_status ;;
             5) sync_time_auto ;;
             6) show_time_raw_diagnostics ;;

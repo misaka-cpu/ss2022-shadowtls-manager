@@ -45,9 +45,10 @@ info_get() {
 }
 menu_sep() { :; }
 read_menu_choice() { printf -v "$1" '%s' 3; }
-info_set() { :; }
-write_ss2022_config() { :; }
-restart_service() { :; }
+is_ss2022_installed() { return 0; }
+is_shadowtls_enabled_real() { return 1; }
+apply_config_change() { :; }
+check_ss_port() { :; }
 set_udp_mode > "$test_root/output"
 [[ "$(grep -Fc '检测到 nft 命令' "$test_root/output")" == 1 ]]
 [[ "$(grep -Fc '端口 22101/tcp/udp ' "$test_root/output")" == 1 ]]
