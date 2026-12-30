@@ -4,7 +4,7 @@ SS2022 + ShadowTLS v3 一体化管理脚本，适用于 Debian / Ubuntu / CentOS
 
 ## 当前状态
 
-- 当前版本：**v1.0.24**
+- 当前版本：**v1.0.25**
 - 状态：**稳定版**
 - 已在 Debian / Ubuntu / CentOS 9 上经过实测；仍建议先在干净 Debian / Ubuntu / CentOS 测试后再用于长期环境
 
@@ -18,7 +18,7 @@ SS2022 + ShadowTLS v3 一体化管理脚本，适用于 Debian / Ubuntu / CentOS
 6. **支持 sing-box / mihomo / Clash Meta / Shadowrocket / Surge 客户端配置输出**
 7. **支持时间同步检查和校准**：分别显示系统报告的时钟状态和本机 NTP 服务状态；识别 `systemd-timesyncd` / `chronyd` / `chrony` / `ntp` / `ntpd` / `ntpsec` / `openntpd`，优先选择运行中的服务；不自动安装 chrony
 8. **统一一键检查更新**：管理脚本本体 + `shadowsocks-rust` + `shadow-tls` + 快捷命令 wrapper 一表呈现，下载后 `bash -n` 校验通过才覆盖
-9. **一键完整卸载**：严格停服 + 残留进程 TERM/KILL + 端口释放检测，删除项目配置且不备份；卸载前需自行保存节点信息，完成后显示详细总结
+9. **一键完整卸载**：仅停止本项目的 systemd 服务，检查端口释放情况，删除项目配置且不备份。卸载前需自行保存节点信息
 10. **安全边界**：
     - **不执行** `nft flush ruleset` / `nft -f` / `nft delete`
     - **不修改** `/etc/nftables.conf`
@@ -54,6 +54,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/misaka-cpu/ss2022-shadowtls-
 
 从 **v1.0.24** 起，安装提示与主菜单使用相同的安装判断。首次安装只有在配置和服务文件写入、服务启动成功后才记录“已安装”；旧版下载失败留下的单独标记会在重试安装时纠正。如果已有配置但安装不完整，仍须确认覆盖并备份已有配置。正常重装仍保留确认流程；重装失败不会清除原有的已安装标记，也不会报告本次安装成功。
 
+从 **v1.0.25** 起，配置变更会先备份受影响的文件到 `/etc/ss2022-shadowtls-manager/backup/change.*`，备份失败则停止。服务启动成功后才保存新参数，出错时尝试恢复原文件和服务状态。若提示恢复不完整，请按提示检查备份和服务日志。
+
+启用 ShadowTLS 时，SS2022 后端只监听 `127.0.0.1`，重装或更换本机端口会同步更新转发目标。要使用公网 UDP，请先停用 ShadowTLS，再选择 `udp_only` 或 `tcp_and_udp`。
+
 **已执行一键完整卸载：** 重新运行上面的命令，按全新安装流程配置即可。完整卸载不会保留或自动恢复原端口、密码等配置；安装完成后，按新节点信息更新客户端。
 
 **仍保留安装但遇到 `GLIBC_2.38` / `GLIBC_2.39 not found`：** 先运行上面的命令加载新版管理脚本，再选择 `7) 一键检查更新`。当 shadowsocks-rust 显示 `需修复（ssserver 无法运行）` 时，确认执行更新，即使版本号相同也会重新下载可运行的程序，保留现有端口、密码和配置。
@@ -61,7 +65,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/misaka-cpu/ss2022-shadowtls-
 `install.sh` 负责 bootstrap：
 
 1. 检查 root
-2. **自动准备主脚本运行所需的全部必需依赖**（`ca-certificates curl jq xz-utils iproute2 dnsutils` / RHEL 系为 `... xz iproute bind-utils`），并做二次检查
+2. **自动准备主脚本运行所需的全部必需依赖**（`ca-certificates curl jq xz-utils iproute2 openssl tar` / RHEL 系为 `... xz iproute openssl tar`），并做二次检查
 3. 分别读取系统时钟同步报告和已知 NTP 服务；通过 `systemctl show` 的 `LoadState` 属性检测服务，不解析服务列表。未检测到已知服务或无法读取状态时，只给出可选手动安装 `chrony` 的命令，不询问 y/N、不自动安装
 4. 下载主脚本到 `/tmp` 临时文件并执行 `bash -n` 校验
 5. 备份旧版本并安装主脚本
@@ -110,8 +114,8 @@ ss2022
 ## 主菜单
 
 ```
-SS2022 + ShadowTLS 管理脚本 v1.0.24
-版本: v1.0.24  监听模式: dual
+SS2022 + ShadowTLS 管理脚本 v1.0.25
+版本: v1.0.25  监听模式: dual
 IPv4: x.x.x.x
 IPv6: xxxx::xxxx
 SS2022: 已安装 / 运行中  端口: 18388  模式: tcp_only
@@ -141,8 +145,8 @@ NTP 服务: systemd-timesyncd.service（运行中）
 - 仅列状态表，**用户确认 `y` 后才应用更新**
 - 管理脚本更新前会备份当前版本，下载后 `bash -n` 校验通过才覆盖
 - shadowsocks-rust 会检查已有程序能否运行；无法运行时显示 `需修复（ssserver 无法运行）`，确认后支持同版本修复并保留配置
-- 二进制更新失败会自动从备份回滚到旧版本并校验服务恢复运行
-- 仓库 Private 导致 raw 下载失败时，提示用 `scp` 或 `git pull` 手动更新，不报硬错
+- 二进制更新先下载并验证，验证通过、备份成功后才替换文件并重启服务。启动或版本保存失败时尝试恢复旧文件和服务，保留原版本记录。停用中的 ShadowTLS 更新后仍保持停用
+- 未安装的组件跳过查询。安装不完整、版本未知、远程查询失败会分别提示，不会汇总为“全部已是最新”
 
 ## 一键完整卸载
 
@@ -153,9 +157,9 @@ NTP 服务: systemd-timesyncd.service（运行中）
 **会做**：
 
 - 直接删除本项目配置、状态文件及项目内备份
-- 严格停服：`disable --now` 两个 unit → `daemon-reload` → `reset-failed` → 残留进程 TERM 2s 后 KILL
+- 检查 systemd 单元路径和项目标记，仅停止并禁用本项目服务。无法确认归属时中止清理
 - 删除项目自有文件（含 `/usr/local/bin/ss2022` wrapper，前提是包含 `managed by ss2022-shadowtls-manager` 标记）
-- 报告每个端口的释放状态；仍占用时区分"本项目残留"与"非本项目进程"，并附占用进程明细
+- 报告端口的释放状态和占用进程明细，不按进程名终止其它实例
 
 **不会做**：
 
@@ -183,8 +187,8 @@ NTP 服务: systemd-timesyncd.service（运行中）
 
 | 现象 | 排查路径 |
 |---|---|
-| 一键完整卸载后端口仍被占用 | 卸载总结会区分"本项目残留"与"非本项目进程"，本项目残留会自动 TERM/KILL；非本项目进程请按列出的 `pid` / 进程名自行处理 |
-| 重新安装同端口提示被占用 | 安装时若占用者是本项目残留进程，菜单会提示并询问是否清理；若是其它进程，请输入其它端口 |
+| 一键完整卸载后端口仍被占用 | 查看卸载总结中的占用进程，核实所属服务后手动处理。脚本不会按名称批量结束进程 |
+| 重新安装同端口提示被占用 | 按转发模式分别检查 TCP、UDP。只有能确认全部占用者都是本项目对应服务主进程时才能复用，请检查其它进程或更换端口 |
 | `GLIBC_2.38` / `GLIBC_2.39 not found` | GNU 二进制与系统 glibc 不兼容；按「一行安装」中的说明加载 v1.0.21 或更新管理脚本，再安装或执行同版本修复，使用 musl 包 |
 | `ssserver` 其它启动失败 | `journalctl -u ss2022 -n 80 --no-pager`；根据具体错误检查二进制可运行性、端口占用、配置和 PSK 长度 |
 | `shadow-tls` 启动失败 | 检查 `/etc/shadowtls/config.env` 中 `SERVER_ADDR` 是否指向 SS2022 本机端口；`shadow-tls --help` 验证二进制 |
@@ -220,7 +224,8 @@ NTP 服务: systemd-timesyncd.service（运行中）
 - **v1.0.21**：改用 musl 静态版 ssserver，安装前验证二进制能否运行；重装及一键更新可修复同版本的 glibc 不兼容二进制。
 - **v1.0.22**：nftables 改为普通信息提示，移除未经检测的管理项目名称及固定表/链的示例命令；TCP+UDP 合并提示，保留 ufw/firewalld 的逐协议确认流程。
 - **v1.0.23**：NTP 检测改读服务属性并优先运行中的服务，分开显示时钟与服务状态；发布文件下载延长超时、有限重试和本次安装内断点续传。
-- **v1.0.24**（当前）：修复安装失败却提示已安装；统一安装判断、延后成功标记、纠正旧失败标记，同时保留已有配置的覆盖确认。
+- **v1.0.24**：修复安装失败却提示已安装；统一安装判断、延后成功标记、纠正旧失败标记，同时保留已有配置的覆盖确认。
+- **v1.0.25**（当前）：配置变更失败尝试恢复，优化二进制更新、端口检查、服务归属判断和依赖检测。
 - **v1.0.x**：仅修复缺陷，不引入 breaking change
 
 ## 贡献 / 反馈

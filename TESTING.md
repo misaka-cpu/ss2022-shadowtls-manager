@@ -35,9 +35,9 @@
   - ☐ `正在安装缺失依赖...`
   - ☐ `日志：`
   - ☐ `/tmp/ss2022-bootstrap-deps-install.$$.log` 单独一行显示
-- ☐ **(Unreleased)** 干净 Debian/Ubuntu：`install.sh` 自动安装 `ca-certificates curl jq xz-utils iproute2 dnsutils`（索引 30s 超时 / 安装 90s 超时；apt/dpkg 原始输出写入 bootstrap 日志，不刷屏）
-- ☐ **(v1.0.16)** CentOS/RHEL：`install.sh` 自动安装 `ca-certificates curl jq xz iproute bind-utils`
-- ☐ **(v1.0.19)** 安装后二次检查 `curl` / `jq` / `xz·xzcat` / `ip·ss` / `dig·nslookup` 全部可用 → 打印 `依赖检查完成。`，或在包管理器返回异常但命令可用时打印 `依赖已满足。` + `继续。` + 单独日志路径 → 继续下载主脚本并进入菜单
+- ☐ **(Unreleased)** 干净 Debian/Ubuntu：`install.sh` 自动安装 `ca-certificates curl jq xz-utils iproute2 openssl tar`（索引 30s 超时 / 安装 90s 超时；apt/dpkg 原始输出写入 bootstrap 日志，不刷屏）
+- ☐ **(v1.0.16)** CentOS/RHEL：`install.sh` 自动安装 `ca-certificates curl jq xz iproute openssl tar`
+- ☐ **(v1.0.19)** 安装后二次检查 `curl` / `jq` / `xz·xzcat` / `ip·ss` / `openssl` / `tar` 全部可用 → 打印 `依赖检查完成。`，或在包管理器返回异常但命令可用时打印 `依赖已满足。` + `继续。` + 单独日志路径 → 继续下载主脚本并进入菜单
 - ☐ **(v1.0.19)** 二次检查仍缺依赖：打印 `依赖安装失败，仍缺少：` + 缺失项 + `日志最后 30 行：`（`tail -30`）+ 当前系统手动命令 → `exit 1`，不进入菜单
 - ☐ `install.sh` 下载主脚本到 `/tmp/ss2022-shadowtls-manager.sh.tmp.$$` → 跑 `bash -n` 通过 → 备份旧版本 → 安装到 `/root/ss2022-shadowtls-manager.sh` → `exec` 进入主菜单
 - ☐ 故意制造下载失败（网络阻断 / 私有仓库）：旧版本不被覆盖；提示"如果仓库为 Private，请使用 scp 或 git pull 手动同步"
@@ -80,6 +80,9 @@
 - ☐ **(v1.0.24)** 首次安装在下载、状态保存、配置写入、服务写入或启动阶段失败：不得记录成功或输出安装完成；所有阶段成功后才写入 installed=true
 - ☐ **(v1.0.24)** 安装不完整但已有配置 / 服务文件：提示“未完成安装或残留配置”并要求确认；取消不得修改已有配置，确认后仍备份已有配置
 - ☐ **(v1.0.24)** 正常重装仍先确认；取消和下载失败不改变原参数，启动失败不清除之前的已安装标记，也不得输出本次安装成功
+- ☐ **(v1.0.25)** `bash tests/test-stability.sh`：临时路径、模拟 systemd、下载和防火墙，验证备份、配置写入、启动和更新失败路径。
+- ☐ 启用 ShadowTLS 时让第二个服务启动失败，检查原 SS 配置、服务状态和 `info.json` 已恢复，不应展示链接或修改防火墙。启用成功后重装 SS 并换端口，验证 `SERVER_ADDR` 和后端端口一致。
+- ☐ 按 `tcp_only` / `udp_only` / `tcp_and_udp` 分别测试占用和防火墙提示。ShadowTLS 不允许 `udp_only` 后端，也不承诺公网 UDP。
 - ☐ 快捷命令未安装时显示 "未安装"；本项目 wrapper 已安装显示 "ss2022"；存在同名非本项目文件显示 "冲突"
 - ☐ 时间同步未配置时显示 "未检测"；已同步显示 "已同步"
 - ☐ **(v1.0.19)** 服务管理 / 网络与时间 / 高级设置子菜单显示为固定左对齐文本
@@ -92,9 +95,9 @@
 ## 2.5 依赖检查（菜单内仅检查，不执行包管理器）
 
 - ☐ 必需命令齐全时：依赖阶段只打印 `>>> 检查基础依赖` + `[成功] 必需依赖已满足`，零等待，立即进入加密方式选择
-- ☐ **(v1.0.16 关键)** 必需依赖缺失（如未安装 `jq` / `xz` / `dig` 任一）时直接运行主脚本：
+- ☐ **(v1.0.16 关键)** 必需依赖缺失（如未安装 `jq` / `xz` / `openssl` / `tar` 任一）时直接运行主脚本：
   - ☐ `[错误] 缺少必需依赖，无法继续安装 SS2022。`
-  - ☐ 块状输出 `缺失项：`，逐行列出 `  - jq` / `  - xz/xzcat` / `  - dig/nslookup` 等可读标签，块内不重复 `[错误]`
+  - ☐ 块状输出 `缺失项：`，逐行列出 `  - jq` / `  - xz/xzcat` / `  - openssl` / `  - tar` 等可读标签，块内不重复 `[错误]`
   - ☐ **绝不**出现 `是否现在尝试自动安装缺失依赖？[y/N]:` 询问，也不触发任何 apt/dnf/yum
   - ☐ 块状输出 `推荐修复方式：`，包含「方式一：重新运行一行安装命令」（带 `install.sh` 一行命令，交由 bootstrap 自动修复）与「方式二：手动安装依赖」
   - ☐ Debian/Ubuntu 只显示 apt 修复命令
@@ -157,7 +160,7 @@
 - ☐ 自定义 PSK 输入"短字符串" → 校验失败 → 提示重输或留空
 - ☐ 端口非法（如 0 / 70000）→ 提示重输
 - ☐ 端口被**其它**进程占用 → 提示 "请输入其它端口"，不再"仍使用 [y/N]"
-- ☐ 端口被**本项目 ssserver/shadow-tls 残留**占用 → 提示并询问 "是否清理本项目残留进程"
+- ☐ 仅当所有监听者属于本项目对应单元的 MainPID 时允许复用；其它同名进程、混合占用均拒绝，不得终止进程。
 
 ---
 
@@ -248,11 +251,11 @@
 ## 9. 一键检查更新
 
 - ☐ 主菜单 7：列 4 个组件状态表（管理脚本 / shadowsocks-rust / shadow-tls / 快捷命令）
-- ☐ 无可用更新时：`log_ok "全部已是最新"`，直接返回
+- ☐ 只在所有组件均为已最新、正常或未安装时显示“全部已是最新”。网络失败、安装不完整、版本未知单独提示。
 - ☐ 有可用更新时：`[y/N]` 确认；N → 不应用
 - ☐ Y → 按顺序应用：管理脚本 → ssserver → shadow-tls → 快捷命令
 - ☐ 管理脚本下载后必须 `bash -n` 校验通过才覆盖；失败 → 旧脚本不动 → 提示
-- ☐ ssserver / shadow-tls 更新失败 → 自动回滚到旧二进制 → `is-active` 校验 → 仍失败时打印 `systemctl status` + `journalctl -n 80`
+- ☐ 下载、可执行性校验或备份失败不重启服务。切换后启动或保存版本失败，尝试恢复旧二进制并检查服务，版本记录保持不变。停用的 ShadowTLS 不应被拉起。
 - ☐ Private 仓库时 raw 下载失败 → 提示 "如果仓库是 Private，请使用 scp 或 git pull 手动更新"，不报硬错
 - ☐ GitHub API 限流时 → 自动回退到 `releases/latest` 302 跳转抓 tag
 
@@ -264,7 +267,7 @@
 
 - ☐ 主菜单 8 → 显示删除清单（含 `/usr/local/bin/ss2022` "仅当包含标记时" 说明）
 - ☐ 必须输入 `YES`（其它任何输入 → log_info 已取消）
-- ☐ YES 后流程：备份 → `stop_project_services_strict`（disable --now → daemon-reload → reset-failed → 残留进程 TERM 2s → KILL）→ 删项目文件 → 删 `/usr/local/bin/ss2022`（必校验标记）→ 删 `PROJECT_ETC/` → rmdir `SS_DIR` / `STLS_DIR`（仅当空）→ daemon-reload + reset-failed → 端口释放检测
+- ☐ YES 后流程：只停用归属已确认的 systemd 单元 → 删项目文件和带标记的快捷命令 → 删项目状态及备份 → 删除空配置目录 → 重载 systemd → 检查端口。禁止按进程名清理。
 - ☐ 输出 `=== 一键完整卸载完成 ===` 总结表，含每项状态（服务/二进制/快捷命令/状态目录/3 个端口）
 - ☐ 总结显式声明 "未备份：一键完整卸载按设计直接删除本项目配置"（v1.0.0 默认不备份）
 - ☐ YES 前的提示包含 "此操作不可逆。" 与 "一键完整卸载将直接删除本项目配置和服务文件，不再备份"
@@ -315,7 +318,7 @@
 
 - ☐ README 一行安装命令可被复制粘贴运行
 - ☐ README 显示当前版本号与 SCRIPT_VERSION 常量一致
-- ☐ install.sh 包含 `readonly INSTALLER_VERSION="v1.0.24"`，并与 MANAGER_VERSION / SCRIPT_VERSION 一致
+- ☐ install.sh 包含 `readonly INSTALLER_VERSION="v1.0.25"`，并与 MANAGER_VERSION / SCRIPT_VERSION 一致
 - ☐ CHANGELOG 包含从 v0.1.0 到当前版本的条目
 - ☐ TESTING.md（本文件）与实际行为一致
 
